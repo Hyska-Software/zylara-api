@@ -1,5 +1,6 @@
 //! Model catalog synced from official upstream APIs + credit pricing engine.
 
+pub mod availability;
 pub mod models_dev;
 pub mod registry;
 pub mod sync;

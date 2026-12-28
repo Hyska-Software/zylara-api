@@ -427,6 +427,7 @@ impl ModelRow {
 pub struct ModelRegistry {
     models: Vec<ModelRow>,
     index: HashMap<String, usize>,
+    upstream_overrides: HashMap<String, bool>,
 }
 
 impl ModelRegistry {
@@ -439,7 +440,28 @@ impl ModelRegistry {
         Self {
             models: rows,
             index,
+            upstream_overrides: HashMap::new(),
         }
+    }
+
+    pub fn with_upstream_overrides(mut self, overrides: HashMap<String, bool>) -> Self {
+        self.upstream_overrides = overrides;
+        self
+    }
+
+    /// Effective provider availability: configured in `upstreams.toml` and not
+    /// disabled by the admin console. Missing override rows mean enabled.
+    pub fn upstream_enabled(&self, config: &Config, upstream_id: &str) -> bool {
+        let configured = config
+            .upstream(upstream_id)
+            .map(|upstream| upstream.enabled)
+            .unwrap_or(false);
+        configured
+            && self
+                .upstream_overrides
+                .get(upstream_id)
+                .copied()
+                .unwrap_or(true)
     }
 
     pub async fn load_enabled(pool: &PgPool) -> anyhow::Result<Self> {
@@ -449,7 +471,7 @@ impl ModelRegistry {
                     m.context_window, m.max_output, m.description, m.tags, m.status, p.cost
                FROM upstream_models m
                JOIN model_prices p ON p.public_id = m.public_id
-              WHERE m.enabled = TRUE
+              WHERE m.enabled = TRUE AND m.admin_enabled = TRUE
               ORDER BY m.upstream, m.display_name, m.public_id",
         )
         .fetch_all(pool)
@@ -486,7 +508,8 @@ impl ModelRegistry {
                 cost,
             });
         }
-        Ok(Self::from_rows(models))
+        let overrides = crate::models::availability::load_upstream_overrides(pool).await?;
+        Ok(Self::from_rows(models).with_upstream_overrides(overrides))
     }
 
     pub fn get(&self, public_id: &str) -> Option<&ModelRow> {
@@ -506,7 +529,7 @@ impl ModelRegistry {
     pub fn public_models_json(&self, config: &Config) -> Vec<Value> {
         self.models
             .iter()
-            .map(|row| row.to_public_json(config.upstream_enabled(&row.upstream)))
+            .map(|row| row.to_public_json(self.upstream_enabled(config, &row.upstream)))
             .collect()
     }
 }

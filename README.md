@@ -6,7 +6,8 @@ Serviço Rust (Axum + SQLx/Postgres) que dá suporte ao provedor nativo **Zylara
 - API keys de inferência (`zyl_sk_…`), carteira de créditos em `micro-USD` (1 crédito = US$ 1,00), cota mensal e ledger append-only;
 - compra de créditos via **Stripe Checkout** com webhooks assinados e idempotentes (refund/dispute ajustam o saldo);
 - catálogo de modelos sincronizado a partir das **APIs oficiais** dos provedores (OpenAI, Anthropic, Google, DeepSeek e Moonshot);
-- gateway de inferência que fala os protocolos nativos (`openai-chat`, `openai-responses`, `anthropic`, `google`) sem tradução, com tee de uso e liquidação por preço de tabela em dólar.
+- gateway de inferência que fala os protocolos nativos (`openai-chat`, `openai-responses`, `anthropic`, `google`) sem tradução, com tee de uso e liquidação por preço de tabela em dólar;
+- **console administrativo privado** (`/v1/admin/*` e `/admin` no LuminaSite) com login por duas chaves (K1 + TOTP), sessão host-only, CSRF por sessão, lockout, reautenticação para ações críticas, auditoria append-only e gestão de usuários, créditos, modelos e provedores.
 
 O console web (`/billing`, `/api-keys` e `/usage`) vive no LuminaSite e consome os mesmos endpoints JSON usando a sessão web do navegador (cookie `HttpOnly` + CORS com credenciais e header `x-zylara-csrf` nas mutações). O app desktop e a API compartilham o contrato descrito em [`docs/API.md`](docs/API.md).
 
@@ -106,10 +107,29 @@ Ver `.env.example`. Segredos nunca devem ser commitados. Em produção, sirva o 
 - Tokens sensíveis não aparecem em logs: o access log estruturado (console + `active_logs`) registra request id, método, path sem query string, status, latência, ator, `error_code`, upstream/modelo e metadados de uso; IP/User-Agent só como hash. Prompts, respostas, corpos, headers de autorização, cookies, query strings, e-mails e chaves são descartados/redigidos antes do console e do banco. Ainda assim, configure o proxy reverso para redigir `token`, `code`, `key` e `api_key` das URLs de acesso.
 - Retenção, rotação de chaves, resposta a incidentes e checklist de cutover: ver [`docs/SECURITY.md`](docs/SECURITY.md).
 
+### Console administrativo privado
+
+O console fica em `/{locale}/admin` no LuminaSite e consome `/v1/admin/*` com cookie host-only + `x-zylara-admin-csrf`. Crie o primeiro operador dentro do container (a senha/chave não é armazenada em texto; o bundle aparece uma única vez):
+
+```bash
+docker compose run --rm api cargo run --bin admin -- bootstrap --label "Owner"
+# produção (imagem runtime já contém o binário `admin`):
+docker compose -f docker-compose.prod.yml exec api admin bootstrap --label "Owner"
+# rotação/revogação/desbloqueio/listagem:
+docker compose -f docker-compose.prod.yml exec api admin rotate <admin-id>
+docker compose -f docker-compose.prod.yml exec api admin revoke <admin-id>
+docker compose -f docker-compose.prod.yml exec api admin unlock <admin-id>
+docker compose -f docker-compose.prod.yml exec api admin list
+```
+
+O bundle contém a chave de acesso `zyl_adm_…` (K1) e o segredo TOTP (K2) + URI `otpauth://`. K1 fica só como hash Argon2id; K2 é cifrado com AES-256-GCM no keyring. O login exige as duas chaves e `Origin` do site; após 5 falhas o operador é bloqueado por 15 min. A sessão expira em 15 min de inatividade / 8 h absolutas e ações críticas (créditos, status, exclusão) pedem reautenticação de 5 min. `ADMIN_ALLOWED_CIDRS` é opcional (recomendado em produção); sem ele qualquer IP alcança as rotas, mas ainda precisa das duas chaves. O console só funciona com `PUBLIC_WEB_URL` e `PUBLIC_API_URL` same-site (ex.: `www.zylara.dev` e `api.zylara.dev`). Detalhes em [`docs/API.md`](docs/API.md#5-console-administrativo-privado-v1admin) e [`docs/SECURITY.md`](docs/SECURITY.md).
+
+Modelos e provedores têm kill switch próprio: `upstream_models.admin_enabled` e `upstream_admin_state` não são sobrescritos pelo sync diário; modelo desligado some de `/v1/models` (404 na inferência) e provedor desligado aparece como `disabled` (503 `model_unavailable`).
+
 ### Logs e health
 
 - **Logs**: `src/logging/` inicializa um subscriber `tracing` com dois destinos — console sanitizado e persistência assíncrona em `active_logs` (lote, fila limitada, retry curto e flush no shutdown gracioso). `RUST_LOG` (padrão `info`) filtra ambos; probes de `/healthz` ficam em `debug` para não poluir; `active_logs` persiste alvos da própria API (`zylara_api…`), enquanto logs de dependências ficam só no console. Campos: `level`, `target`, `message`, `request_id`, `method`, `path`, `route`, `status`, `latency_ms`, `user_id`, `api_key_id`, `ip_hash`, `user_agent_hash`, `error_code`, `upstream`, `model_id` e `metadata JSONB`. A inferência registra tokens/custo/latência/TTFT/`usage_estimated`/protocolo sem conteúdo. Retenção: `ACTIVE_LOG_RETENTION_DAYS` (padrão 30 dias), limpeza horária no loop de segurança. Toda resposta devolve `x-request-id` gerado pelo servidor.
-- **Health**: `GET /healthz` (público) retorna `status`, `service`, `version`, `environment`, `timestamp`, `startedAt`, `uptimeSeconds`, `db` e `checks` (`database`, `migrations`, `catalog`, `sync`, `cleanup`, `inference`). HTTP 503 somente para banco/migrations indisponíveis; catálogo/sync/cleanup degradados retornam 200 com `status:"degraded"`. Sem segredos/erros/SQL no corpo; timeout de 2 s, cache de 2 s e rate limit `HEALTH_RPM` (padrão 120/min por IP; `0` desativa). Contrato completo em [`docs/API.md`](docs/API.md#5-health).
+- **Health**: `GET /healthz` (público) retorna `status`, `service`, `version`, `environment`, `timestamp`, `startedAt`, `uptimeSeconds`, `db` e `checks` (`database`, `migrations`, `catalog`, `sync`, `cleanup`, `inference`). HTTP 503 somente para banco/migrations indisponíveis; catálogo/sync/cleanup degradados retornam 200 com `status:"degraded"`. Sem segredos/erros/SQL no corpo; timeout de 2 s, cache de 2 s e rate limit `HEALTH_RPM` (padrão 120/min por IP; `0` desativa). Contrato completo em [`docs/API.md`](docs/API.md#6-health).
 
 ## Estrutura
 

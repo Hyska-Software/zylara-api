@@ -322,6 +322,20 @@ impl Crypto {
             &format!("oauth_login_states:{state_hash}:code_verifier"),
         )
     }
+
+    fn admin_totp_aad(admin_id: Uuid) -> String {
+        format!("admin_totp:{admin_id}")
+    }
+
+    /// Encrypts the TOTP secret of an admin identity. The AAD binds the
+    /// ciphertext to the admin row, so copying it to another admin fails.
+    pub fn encrypt_admin_totp(&self, admin_id: Uuid, secret: &str) -> Result<String> {
+        self.encrypt(secret, &Self::admin_totp_aad(admin_id))
+    }
+
+    pub fn decrypt_admin_totp(&self, admin_id: Uuid, encoded: &str) -> Result<String> {
+        self.decrypt(encoded, &Self::admin_totp_aad(admin_id))
+    }
 }
 
 #[cfg(test)]
@@ -346,6 +360,23 @@ mod tests {
         let mut tampered = encrypted.clone();
         tampered.push('A');
         assert!(crypto.decrypt_user_email(user_id, &tampered).is_err());
+    }
+
+    #[test]
+    fn admin_totp_round_trips_and_is_bound_to_the_admin_id() {
+        let crypto = Crypto::for_tests();
+        let admin_id = Uuid::new_v4();
+        let encrypted = crypto
+            .encrypt_admin_totp(admin_id, "JBSWY3DPEHPK3PXP")
+            .unwrap();
+        assert!(!encrypted.contains("JBSWY3DPEHPK3PXP"));
+        assert_eq!(
+            crypto.decrypt_admin_totp(admin_id, &encrypted).unwrap(),
+            "JBSWY3DPEHPK3PXP"
+        );
+        assert!(crypto
+            .decrypt_admin_totp(Uuid::new_v4(), &encrypted)
+            .is_err());
     }
 
     #[test]

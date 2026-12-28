@@ -128,6 +128,14 @@ pub async fn cleanup_security_tables(pool: &PgPool) -> anyhow::Result<()> {
     sqlx::query("DELETE FROM browser_sessions WHERE expires_at < now() - interval '7 days'")
         .execute(pool)
         .await?;
+    sqlx::query(
+        "DELETE FROM admin_sessions
+          WHERE (revoked_at IS NOT NULL AND revoked_at < now() - interval '7 days')
+             OR idle_expires_at < now() - interval '7 days'
+             OR absolute_expires_at < now() - interval '7 days'",
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

@@ -11,6 +11,7 @@
 //! - `account` / `usage`: JSON endpoints consumed by the app and future console.
 
 pub mod account;
+pub mod admin;
 pub mod audit;
 pub mod auth;
 pub mod billing;
@@ -191,6 +192,7 @@ fn cors_layer(state: &AppState) -> CorsLayer {
             header::ACCEPT,
             HeaderName::from_static("x-api-key"),
             HeaderName::from_static("x-zylara-csrf"),
+            HeaderName::from_static("x-zylara-admin-csrf"),
         ])
         .expose_headers([HeaderName::from_static("x-request-id")])
         .max_age(std::time::Duration::from_secs(600))
@@ -315,6 +317,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/webhooks/stripe", post(billing::webhooks::stripe_webhook))
         .layer(DefaultBodyLimit::max(WEBHOOK_BODY_LIMIT));
     let api_routes = api_routes().layer(DefaultBodyLimit::max(API_JSON_BODY_LIMIT));
+    let admin_state = state.clone();
+    let admin_routes = admin::routes()
+        .route_layer(middleware::from_fn_with_state(admin_state, admin::ip_guard))
+        .layer(DefaultBodyLimit::max(API_JSON_BODY_LIMIT));
 
     let request_state = state.clone();
     let security_state = state.clone();
@@ -322,6 +328,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(web_routes)
         .merge(webhook_routes)
         .merge(api_routes)
+        .merge(admin_routes)
         .merge(inference_routes())
         .layer(cors)
         .layer(middleware::from_fn_with_state(

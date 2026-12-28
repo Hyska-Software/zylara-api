@@ -20,6 +20,7 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=builder /app/target/release/zylara-api /usr/local/bin/zylara-api
 COPY --from=builder /app/target/release/sync-models /usr/local/bin/sync-models
+COPY --from=builder /app/target/release/admin /usr/local/bin/admin
 COPY config ./config
 COPY migrations ./migrations
 RUN useradd --system --create-home --uid 10001 zylara \

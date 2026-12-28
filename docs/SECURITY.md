@@ -62,11 +62,21 @@ chaves anteriores; rotação = adicionar nova chave, trocar a ativa, re-encrypta
 os campos (ou aguardar reescrita) e remover a chave antiga só depois de
 confirmar que não há ciphertexts usando-a (prefixo `v1:<key_id>:`).
 
+### Console administrativo privado
+
+- **Dois segredos independentes, gerados no servidor**: K1 (`zyl_adm_…`, 256 bits) só existe como hash Argon2id + prefixo de busca; K2 (TOTP SHA-1, 6 dígitos, 30 s, janela ±1) só existe como AES-256-GCM com AAD `admin_totp:{admin_id}`. O bundle inicial é impresso uma única vez pelo CLI `admin bootstrap`/`admin rotate`; não há recuperação online, e-mail ou reset.
+- **Sem reutilização de credencial de usuário**: `/v1/admin/*` ignora `zyl_session`, Bearer OAuth e API keys; aceita apenas o cookie host-only `__Host-zyl_admin` (dev `zyl_admin`) com `HttpOnly; Secure; SameSite=Strict; Path=/`, idle de 15 min e absoluto de 8 h. O token é opaco (`zyl_adm_s_…`) e só o SHA-256 fica em `admin_sessions`. Login sem sessão e toda mutação exigem `Origin` igual a `PUBLIC_WEB_URL`; mutações exigem `x-zylara-admin-csrf` derivado do token da sessão.
+- **Anti-força-bruta e replay**: 5 tentativas por IP e por prefixo em 15 min, bloqueio persistido em `admin_users.locked_until`; prefixo inexistente executa Argon2 dummy; `totp_last_step` só avança e rejeita código repetido; `admin_mutations` reaproveita `MUTATION_RPM`. Ajustes de crédito, suspensão/reativação e exclusão exigem `reauth_at` recente (5 min) com novas duas chaves; a rotação é feita pelo CLI no servidor (`admin rotate`).
+- **Privacidade e rastreabilidade**: `ADMIN_ALLOWED_CIDRS` opcional esconde as rotas com `404` fora da rede; respostas `/v1/admin/*` são `no-store`; `/admin` no site tem `noindex`, `Disallow` e CSP com nonce; e-mails aparecem mascarados na lista; `admin_audit_log` é append-only, grava ações críticas na mesma transação e nunca recebe chaves, TOTP, e-mails ou prompts. O logout admin envia `Clear-Site-Data` no origin da API (também encerra `zyl_session` naquele navegador).
+- **Rotação/incidente**: `admin rotate <id>` gera novo K1+K2 e revoga todas as sessões do admin; `admin revoke <id>` revoga o operador; `admin unlock <id>` limpa lockout. Em incidente, revogue todos os admins, limpe `admin_sessions` via CLI/expiração e, se necessário, restrinja `ADMIN_ALLOWED_CIDRS`. Nunca coloque K1/K2 em tickets, logs ou no repositório.
+
 ## 2. Retenção
 
 | Dado | Vida útil | Limpeza |
 | --- | --- | --- |
 | `browser_sessions` | 30 dias absolutos, 7 dias de inatividade | `cleanup_security_tables` (1×/h) após expiração + 7 dias |
+| `admin_sessions` | 15 min de inatividade, 8 h absolutos | `cleanup_security_tables` remove expiradas/revogadas após 7 dias |
+| `admin_audit_log` | retenção de auditoria (recomendado ≥ 1 ano) | política do operador; nunca guarda segredos/TOTP |
 | `oauth_login_states` | 10 minutos | diária, após expiração + 1 dia |
 | `oauth_codes` | 5 minutos | diária, após expiração + 1 dia |
 | `email_tokens` | verificação 24 h; reset 1 h | após expiração + 7 dias |
@@ -126,6 +136,10 @@ devem ser tratadas pelo operador com backup e trilha de auditoria.
 - **Tokens de sessão/OAuth/API keys**: revogar via reset de senha, família OAuth
   ou exclusão de API key; após incidente, revogar todas as chaves e sessões do
   usuário.
+- **Credenciais administrativas**: `admin rotate <id>` emite novo K1+TOTP e
+  revoga as sessões do operador; `admin revoke <id>` desativa o operador. Se o
+  banco vazar, as sessões são só hash e o TOTP está cifrado pelo keyring; ainda
+  assim rotacione K1/K2 e o keyring conforme o caso.
 
 ## 5. Resposta a incidentes
 

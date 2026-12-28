@@ -27,6 +27,26 @@ pub struct AdjustmentResult {
     pub balance_after_micro_usd: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct AdminAdjustmentOutcome {
+    pub applied: bool,
+    pub ledger_id: i64,
+    pub balance_after_micro_usd: i64,
+}
+
+#[derive(Debug)]
+pub enum AdminAdjustmentError {
+    InsufficientAvailable { available_micro_usd: i64 },
+    IdempotencyConflict,
+    Database(anyhow::Error),
+}
+
+impl From<sqlx::Error> for AdminAdjustmentError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error.into())
+    }
+}
+
 async fn lock_or_create_wallet(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: Uuid,
@@ -93,6 +113,99 @@ pub async fn apply_ledger_movement_tx(
     .await?;
     Ok(AdjustmentResult {
         applied: true,
+        balance_after_micro_usd: balance_after,
+    })
+}
+
+/// Applies an administrative wallet movement inside an existing transaction.
+///
+/// Ordering matches the rest of the ledger: wallet row lock first, then
+/// idempotency lookup, active holds check and append-only insert. Debits may
+/// never make the available balance negative. Repeating the same
+/// `idempotency_key` with the same user/amount returns the original outcome
+/// (`applied=false`); reusing it for a different target is a conflict.
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_admin_adjustment_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+    admin_id: Uuid,
+    amount_micro_usd: i64,
+    reason: &str,
+    idempotency_key: &str,
+) -> Result<AdminAdjustmentOutcome, AdminAdjustmentError> {
+    let balance = lock_or_create_wallet(tx, user_id)
+        .await
+        .map_err(AdminAdjustmentError::Database)?;
+    let existing = sqlx::query(
+        "SELECT id, user_id, amount_micro_usd, balance_after_micro_usd, kind
+           FROM credit_ledger
+          WHERE idempotency_key = $1
+          FOR UPDATE",
+    )
+    .bind(idempotency_key)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(row) = existing {
+        let same_target = row.get::<Uuid, _>("user_id") == user_id
+            && row.get::<i64, _>("amount_micro_usd") == amount_micro_usd
+            && row.get::<String, _>("kind") == "admin_adjustment";
+        if !same_target {
+            return Err(AdminAdjustmentError::IdempotencyConflict);
+        }
+        return Ok(AdminAdjustmentOutcome {
+            applied: false,
+            ledger_id: row.get("id"),
+            balance_after_micro_usd: row.get("balance_after_micro_usd"),
+        });
+    }
+
+    let held: (i64,) = sqlx::query_as(
+        "SELECT COALESCE(SUM(amount_micro_usd), 0)::BIGINT
+           FROM credit_holds
+          WHERE user_id = $1 AND status = 'held' AND expires_at > now()",
+    )
+    .bind(user_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let available = balance.saturating_sub(held.0).max(0);
+    let balance_after = balance.checked_add(amount_micro_usd).ok_or(
+        AdminAdjustmentError::InsufficientAvailable {
+            available_micro_usd: available,
+        },
+    )?;
+    if amount_micro_usd < 0 && balance_after < held.0 {
+        return Err(AdminAdjustmentError::InsufficientAvailable {
+            available_micro_usd: available,
+        });
+    }
+
+    sqlx::query("UPDATE wallets SET balance_micro_usd = $1, updated_at = now() WHERE user_id = $2")
+        .bind(balance_after)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    let metadata = serde_json::json!({
+        "adminId": admin_id,
+        "reason": reason,
+    });
+    let inserted = sqlx::query(
+        "INSERT INTO credit_ledger
+            (user_id, kind, amount_micro_usd, balance_after_micro_usd, reference_type,
+             reference_id, idempotency_key, metadata)
+         VALUES ($1, 'admin_adjustment', $2, $3, 'admin_user', $4, $5, $6)
+         RETURNING id",
+    )
+    .bind(user_id)
+    .bind(amount_micro_usd)
+    .bind(balance_after)
+    .bind(admin_id.to_string())
+    .bind(idempotency_key)
+    .bind(metadata)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(AdminAdjustmentOutcome {
+        applied: true,
+        ledger_id: inserted.get("id"),
         balance_after_micro_usd: balance_after,
     })
 }

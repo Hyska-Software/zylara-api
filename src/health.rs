@@ -379,11 +379,12 @@ async fn collect_db_checks(pool: &PgPool, now: DateTime<Utc>) -> DbSnapshot {
 
     let catalog = match sqlx::query(
         "SELECT
-            (SELECT COUNT(*)::BIGINT FROM upstream_models WHERE enabled) AS models_enabled,
+            (SELECT COUNT(*)::BIGINT FROM upstream_models
+              WHERE enabled AND admin_enabled) AS models_enabled,
             (SELECT COUNT(*)::BIGINT
                FROM upstream_models m
                JOIN model_prices p ON p.public_id = m.public_id
-              WHERE m.enabled) AS models_priced",
+              WHERE m.enabled AND m.admin_enabled) AS models_priced",
     )
     .fetch_one(pool)
     .await

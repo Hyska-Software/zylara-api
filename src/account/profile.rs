@@ -984,64 +984,9 @@ pub async fn delete_account(
         .await?;
     }
 
-    sqlx::query("DELETE FROM browser_sessions WHERE user_id = $1")
-        .bind(user_id)
-        .execute(&mut *tx)
+    crate::account::deletion::delete_user_account_tx(&mut tx, user_id)
         .await
-        .map_err(db_error)?;
-    sqlx::query("DELETE FROM oauth_codes WHERE user_id = $1")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-    sqlx::query("UPDATE oauth_refresh_tokens SET replaced_by = NULL WHERE user_id = $1")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-    sqlx::query("DELETE FROM oauth_refresh_tokens WHERE user_id = $1")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-    sqlx::query("DELETE FROM oauth_access_tokens WHERE user_id = $1")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-    sqlx::query("DELETE FROM user_identities WHERE user_id = $1")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-    sqlx::query("DELETE FROM email_tokens WHERE user_id = $1")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-    sqlx::query(
-        "UPDATE api_keys SET revoked_at = now()
-          WHERE user_id = $1 AND revoked_at IS NULL",
-    )
-    .bind(user_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_error)?;
-    sqlx::query(
-        "UPDATE users
-            SET status = 'deleted',
-                email = NULL, email_enc = NULL, email_hash = NULL, email_verified_at = NULL,
-                name = '', name_enc = NULL,
-                password_hash = NULL, password_changed_at = NULL,
-                stripe_customer_id = NULL, stripe_customer_id_enc = NULL, stripe_customer_hash = NULL,
-                pending_email_enc = NULL, pending_email_hash = NULL, pending_email_requested_at = NULL,
-                updated_at = now()
-          WHERE id = $1",
-    )
-    .bind(user_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_error)?;
+        .map_err(|error| ApiError::internal(format!("db: {error}")))?;
     tx.commit().await.map_err(db_error)?;
 
     crate::audit::record(

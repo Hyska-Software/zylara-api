@@ -28,6 +28,8 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use zylara_api::admin::keys::generate_admin_bundle;
+use zylara_api::admin::totp;
 use zylara_api::config::{Config, UpstreamConfig};
 use zylara_api::mailer::{Mailer, MemoryMailer};
 use zylara_api::models::sync::{sync_all, sync_catalog, sync_prices};
@@ -51,7 +53,9 @@ async fn reset_database(pool: &PgPool) {
                   oauth_access_tokens, oauth_refresh_tokens, api_keys, wallets, credit_holds,
                   credit_ledger, purchases, stripe_events, account_limits, usage_records,
                   upstream_models, model_prices, model_sync_runs, oauth_login_states,
-                  rate_limit_buckets, security_audit_log, active_logs RESTART IDENTITY CASCADE",
+                  rate_limit_buckets, security_audit_log, active_logs,
+                  admin_users, admin_sessions, admin_audit_log, upstream_admin_state
+                  RESTART IDENTITY CASCADE",
     )
     .execute(pool)
     .await
@@ -71,7 +75,7 @@ struct MockState {
     upstream_last_body: Arc<Mutex<Option<Value>>>,
     upstream_last_auth: Arc<Mutex<Option<String>>>,
     stripe_last_checkout: Arc<Mutex<Option<HashMap<String, String>>>>,
-    /// `(input, output)` USD/MTok of `gpt-test` in the mock models.dev catalog.
+    /// `(input, output)` USD/MTok of `gpt-5.5-test` in the mock models.dev catalog.
     models_dev_price: Arc<Mutex<(f64, f64)>>,
 }
 
@@ -86,21 +90,21 @@ async fn mock_models(AxumState(state): AxumState<MockState>, headers: HeaderMap)
         "data": [
             {
                 // Priced by models.dev (the inline cost below must be ignored).
-                "id": "gpt-test",
+                "id": "gpt-5.5-test",
                 "context_window": 64000,
                 "max_output_tokens": 1000,
                 "cost": { "input": 99.0, "output": 99.0 }
             },
             {
                 // Not indexed by models.dev: falls back to the inline cost.
-                "id": "gpt-inline-only",
+                "id": "gpt-5.5-inline-only",
                 "display_name": "GPT Inline Only",
                 "cost": { "input": 2.0, "output": 20.0 }
             },
-            { "id": "gpt-unpriced" },
+            { "id": "gpt-5.5-unpriced" },
             {
                 // models.dev says its output is audio, so it is not a chat model.
-                "id": "gpt-voice",
+                "id": "gpt-5.5-voice",
                 "cost": { "input": 1.0, "output": 10.0 }
             },
             {
@@ -122,8 +126,8 @@ async fn mock_models_dev(AxumState(state): AxumState<MockState>) -> Response {
         "openai": {
             "id": "openai",
             "models": {
-                "gpt-test": {
-                    "id": "gpt-test",
+                "gpt-5.5-test": {
+                    "id": "gpt-5.5-test",
                     "name": "GPT Test",
                     "description": "Modelo de teste do models.dev",
                     "cost": {
@@ -145,8 +149,8 @@ async fn mock_models_dev(AxumState(state): AxumState<MockState>) -> Response {
                     "attachment": true,
                     "modalities": { "input": ["text", "image"], "output": ["text"] }
                 },
-                "gpt-voice": {
-                    "id": "gpt-voice",
+                "gpt-5.5-voice": {
+                    "id": "gpt-5.5-voice",
                     "cost": { "input": 1, "output": 10 },
                     "modalities": { "input": ["text"], "output": ["audio"] }
                 }
@@ -1179,16 +1183,17 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
         .iter()
         .any(|url| url.as_str() == Some(models_dev_url.as_str())));
     let gpt_test_source: (String,) =
-        sqlx::query_as("SELECT source_url FROM model_prices WHERE public_id = 'gpt-test'")
+        sqlx::query_as("SELECT source_url FROM model_prices WHERE public_id = 'gpt-5.5-test'")
             .fetch_one(&env.pool)
             .await
             .unwrap();
     assert_eq!(gpt_test_source.0, models_dev_url);
-    let inline_source: (String,) =
-        sqlx::query_as("SELECT source_url FROM model_prices WHERE public_id = 'gpt-inline-only'")
-            .fetch_one(&env.pool)
-            .await
-            .unwrap();
+    let inline_source: (String,) = sqlx::query_as(
+        "SELECT source_url FROM model_prices WHERE public_id = 'gpt-5.5-inline-only'",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
     assert_eq!(inline_source.0, format!("{}/v1/models", env.mock_base));
 
     let session = bootstrap_user(&env, "inference@example.com").await;
@@ -1259,8 +1264,8 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
         .iter()
         .map(|model| model["id"].as_str().unwrap())
         .collect();
-    // gpt-unpriced has no price anywhere; gpt-voice outputs audio (not chat).
-    assert_eq!(listed, vec!["gpt-inline-only", "gpt-test"]);
+    // gpt-5.5-unpriced has no price anywhere; gpt-5.5-voice outputs audio (not chat).
+    assert_eq!(listed, vec!["gpt-5.5-inline-only", "gpt-5.5-test"]);
     let model_by_id = |id: &str| -> &Value {
         models["data"]
             .as_array()
@@ -1269,7 +1274,7 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
             .find(|model| model["id"] == id)
             .unwrap_or_else(|| panic!("modelo {id} ausente em {models}"))
     };
-    let gpt_test = model_by_id("gpt-test");
+    let gpt_test = model_by_id("gpt-5.5-test");
     assert_eq!(gpt_test["upstreamProvider"], "openai");
     assert_eq!(gpt_test["protocols"], json!(["openai-responses"]));
     // models.dev price wins over the inline cost (99/99) from the models API.
@@ -1296,7 +1301,7 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
     );
     assert_eq!(gpt_test["description"], "Modelo de teste do models.dev");
 
-    let inline_only = model_by_id("gpt-inline-only");
+    let inline_only = model_by_id("gpt-5.5-inline-only");
     assert_eq!(inline_only["name"], "GPT Inline Only");
     assert_eq!(inline_only["cost"]["input"], 2.0);
     assert_eq!(inline_only["cost"]["output"], 20.0);
@@ -1304,7 +1309,7 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
 
     // Streaming inference: upstream SSE is passed through and settled by usage.
     let request_body = json!({
-        "model": "gpt-test",
+        "model": "gpt-5.5-test",
         "input": "hello there",
         "stream": true
     });
@@ -1336,7 +1341,7 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
         .unwrap()
         .clone()
         .expect("upstream body");
-    assert_eq!(upstream_body["model"], "gpt-test");
+    assert_eq!(upstream_body["model"], "gpt-5.5-test");
     assert!(upstream_body["max_output_tokens"].as_u64().is_some());
     assert_eq!(
         env.mock.upstream_last_auth.lock().unwrap().as_deref(),
@@ -1394,7 +1399,7 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
         &env.app,
         get_request(
             &format!(
-                "/v1/account/usage?model=gpt-test&provider=openai&status=completed&apiKeyId={api_key_id}"
+                "/v1/account/usage?model=gpt-5.5-test&provider=openai&status=completed&apiKeyId={api_key_id}"
             ),
             &[("authorization", &bearer(&session.access_token))],
         ),
@@ -1417,7 +1422,7 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(summary["totals"]["requests"], 1);
     assert_eq!(summary["totals"]["costMicros"], 200);
-    assert_eq!(summary["groups"][0]["key"], "gpt-test");
+    assert_eq!(summary["groups"][0]["key"], "gpt-5.5-test");
     assert_eq!(summary["groups"][0]["costMicros"], 200);
 
     let (status, hourly) = path_parameter_get(
@@ -1444,7 +1449,7 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
     let (status, facets) =
         path_parameter_get(&env.app, "/v1/account/usage/facets", &session.access_token).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(facets["models"][0]["id"], "gpt-test");
+    assert_eq!(facets["models"][0]["id"], "gpt-5.5-test");
     assert_eq!(facets["providers"][0]["id"], "openai");
     assert_eq!(facets["providers"][0]["enabled"], true);
     assert_eq!(
@@ -1612,7 +1617,7 @@ async fn daily_catalog_and_price_jobs_update_separately() {
     let reports = sync_catalog(&env.pool, &env.state.http, &env.state.config).await;
     assert_eq!(reports.len(), 1);
     assert!(reports[0].ok, "catalog failed: {:?}", reports[0].error);
-    // gpt-test, gpt-inline-only and gpt-unpriced (gpt-voice is audio output).
+    // gpt-5.5-test, gpt-5.5-inline-only and gpt-5.5-unpriced (gpt-5.5-voice is audio output).
     assert_eq!(reports[0].models_upserted, 3);
     assert_eq!(reports[0].prices_seen, 0);
     let enabled: (i64,) =
@@ -1627,8 +1632,8 @@ async fn daily_catalog_and_price_jobs_update_separately() {
         .unwrap();
     assert_eq!(price_rows.0, 0, "o job de catálogo não grava preços");
 
-    // 20:00 job (prices): models.dev for gpt-test, inline raw fallback for
-    // gpt-inline-only; gpt-unpriced stays without a price.
+    // 20:00 job (prices): models.dev for gpt-5.5-test, inline raw fallback for
+    // gpt-5.5-inline-only; gpt-5.5-unpriced stays without a price.
     let reports = sync_prices(&env.pool, &env.state.http, &env.state.config).await;
     assert_eq!(reports.len(), 1);
     assert!(reports[0].ok, "prices failed: {:?}", reports[0].error);
@@ -1642,7 +1647,7 @@ async fn daily_catalog_and_price_jobs_update_separately() {
             .await
             .unwrap();
     let ids: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
-    assert_eq!(ids, vec!["gpt-inline-only", "gpt-test"]);
+    assert_eq!(ids, vec!["gpt-5.5-inline-only", "gpt-5.5-test"]);
     assert_eq!(rows[1].1["input"], 1.0);
     assert_eq!(rows[1].1["output"], 10.0);
     assert_eq!(rows[1].1["tiers"][0]["tier"]["size"], 128_000);
@@ -1656,11 +1661,12 @@ async fn daily_catalog_and_price_jobs_update_separately() {
     let reports = sync_prices(&env.pool, &env.state.http, &env.state.config).await;
     assert_eq!(reports.len(), 1);
     assert!(reports[0].ok, "prices failed: {:?}", reports[0].error);
-    let (cost, source): (Value, Option<String>) =
-        sqlx::query_as("SELECT cost, source_url FROM model_prices WHERE public_id = 'gpt-test'")
-            .fetch_one(&env.pool)
-            .await
-            .unwrap();
+    let (cost, source): (Value, Option<String>) = sqlx::query_as(
+        "SELECT cost, source_url FROM model_prices WHERE public_id = 'gpt-5.5-test'",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
     assert_eq!(cost["input"], 2.5);
     assert_eq!(cost["output"], 25.0);
     assert_eq!(cost["tiers"][0]["input"], 5.0);
@@ -1673,7 +1679,7 @@ async fn daily_catalog_and_price_jobs_update_separately() {
     assert_eq!(reports.len(), 1);
     assert!(!reports[0].ok);
     let (cost,): (Value,) =
-        sqlx::query_as("SELECT cost FROM model_prices WHERE public_id = 'gpt-test'")
+        sqlx::query_as("SELECT cost FROM model_prices WHERE public_id = 'gpt-5.5-test'")
             .fetch_one(&env.pool)
             .await
             .unwrap();
@@ -3282,6 +3288,889 @@ async fn profile_management_and_verified_delete_flow() {
         StatusCode::UNAUTHORIZED,
         "deleted account cannot log in"
     );
+}
+
+/* ------------------------------------------------------------------ */
+/* Private admin console                                               */
+/* ------------------------------------------------------------------ */
+
+const ADMIN_ORIGIN: &str = "http://localhost:3000";
+
+struct AdminCreds {
+    id: Uuid,
+    access_key: String,
+    totp_secret: String,
+}
+
+async fn seed_admin(env: &TestEnv, label: &str) -> AdminCreds {
+    let bundle = generate_admin_bundle(label).expect("admin bundle");
+    let encrypted = env
+        .state
+        .config
+        .crypto
+        .encrypt_admin_totp(bundle.admin_id, &bundle.totp_secret)
+        .expect("encrypt totp");
+    sqlx::query(
+        "INSERT INTO admin_users
+            (id, label, access_key_prefix, access_key_hash, totp_secret_enc)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(bundle.admin_id)
+    .bind(label)
+    .bind(&bundle.prefix)
+    .bind(&bundle.access_key_hash)
+    .bind(encrypted)
+    .execute(&env.pool)
+    .await
+    .expect("insert admin");
+    AdminCreds {
+        id: bundle.admin_id,
+        access_key: bundle.access_key,
+        totp_secret: bundle.totp_secret,
+    }
+}
+
+fn current_totp(secret: &str) -> String {
+    totp::totp_at(secret, totp::current_step(Utc::now())).expect("totp code")
+}
+
+/// Simulates time moving to the next TOTP step so tests can log in/reauth
+/// again immediately without sleeping 30 seconds.
+async fn rewind_admin_totp(env: &TestEnv, admin_id: Uuid) {
+    sqlx::query(
+        "UPDATE admin_users
+            SET totp_last_step = GREATEST(totp_last_step - 1, 0),
+                failed_attempts = 0,
+                locked_until = NULL
+          WHERE id = $1",
+    )
+    .bind(admin_id)
+    .execute(&env.pool)
+    .await
+    .expect("rewind totp");
+}
+
+async fn admin_login_success(env: &TestEnv, creds: &AdminCreds) -> (String, String, Value) {
+    let body = json!({
+        "accessKey": creds.access_key,
+        "totpCode": current_totp(&creds.totp_secret),
+    });
+    let (status, headers, response) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/auth/login",
+            &body,
+            &[
+                ("origin", ADMIN_ORIGIN),
+                ("sec-fetch-site", "same-site"),
+                ("user-agent", "AdminTest/1.0"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "admin login: {}",
+        String::from_utf8_lossy(&response)
+    );
+    let cookie = cookie_pair(&headers, "zyl_admin");
+    let payload: Value = serde_json::from_slice(&response).expect("login json");
+    let csrf = payload["csrfToken"]
+        .as_str()
+        .expect("csrf token")
+        .to_string();
+    (cookie, csrf, payload)
+}
+
+fn admin_write_headers<'a>(cookie: &'a str, csrf: &'a str) -> Vec<(&'a str, &'a str)> {
+    vec![
+        ("cookie", cookie),
+        ("origin", ADMIN_ORIGIN),
+        ("sec-fetch-site", "same-site"),
+        ("x-zylara-admin-csrf", csrf),
+        ("user-agent", "AdminTest/1.0"),
+    ]
+}
+
+fn response_error_code(body: &[u8]) -> String {
+    let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    value["error"]["code"].as_str().unwrap_or("").to_string()
+}
+
+async fn insert_active_api_key(env: &TestEnv, user_id: Uuid) -> String {
+    let generated = zylara_api::auth::tokens::generate_api_key().expect("api key");
+    sqlx::query(
+        "INSERT INTO api_keys
+            (id, user_id, name, key_prefix, key_hash, last_four, scopes, expires_at)
+         VALUES ($1, $2, 'Admin test', $3, $4, $5, ARRAY['inference']::TEXT[],
+                 now() + interval '365 days')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(user_id)
+    .bind(&generated.prefix)
+    .bind(&generated.hash)
+    .bind(&generated.last_four)
+    .execute(&env.pool)
+    .await
+    .expect("insert api key");
+    generated.plain
+}
+
+#[tokio::test]
+async fn admin_auth_requires_two_keys_and_isolated_session() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let creds = seed_admin(&env, "Owner").await;
+    let user = bootstrap_user(&env, "admin-auth-user@example.com").await;
+
+    // No cookie, normal user cookie, and desktop Bearer are all rejected.
+    let (status, _, body) = send(&env.app, get_request("/v1/admin/overview", &[])).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(response_error_code(&body), "admin_session_invalid");
+    let (status, _, _) = send(
+        &env.app,
+        get_request("/v1/admin/overview", &[("cookie", &user.cookie)]),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "user session cannot enter admin"
+    );
+    let bearer_header = format!("Bearer {}", user.access_token);
+    let (status, _, _) = send(
+        &env.app,
+        get_request("/v1/admin/overview", &[("authorization", &bearer_header)]),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "OAuth bearer cannot enter admin"
+    );
+
+    // Login requires the site Origin, the access key and the TOTP code.
+    let code = current_totp(&creds.totp_secret);
+    let login_body = json!({ "accessKey": creds.access_key, "totpCode": code });
+    let (status, _, _) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/auth/login",
+            &login_body,
+            &[("origin", "https://evil.test")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/auth/login",
+            &json!({ "accessKey": "zyl_adm_00000000_wrongwrongwrongwrongwrongwrongwrongwrong", "totpCode": code }),
+            &[("origin", ADMIN_ORIGIN), ("sec-fetch-site", "same-site")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(response_error_code(&body), "invalid_admin_credentials");
+
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/auth/login",
+            &json!({ "accessKey": creds.access_key, "totpCode": "000000" }),
+            &[("origin", ADMIN_ORIGIN), ("sec-fetch-site", "same-site")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(response_error_code(&body), "invalid_admin_credentials");
+
+    rewind_admin_totp(&env, creds.id).await;
+    let (cookie, csrf, payload) = admin_login_success(&env, &creds).await;
+    assert_eq!(payload["admin"]["label"], "Owner");
+    assert!(cookie.starts_with("zyl_admin=zyl_adm_s_"));
+    assert!(!csrf.is_empty());
+
+    let (status, _headers, payload) = send(
+        &env.app,
+        get_request("/v1/admin/auth/session", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let session_payload: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(session_payload["csrfToken"], csrf);
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/overview", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let overview: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(overview["users"]["total"], 1);
+
+    // CORS preflight must advertise the admin CSRF header.
+    let preflight = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/v1/admin/users/00000000-0000-0000-0000-000000000000/status")
+        .header(header::ORIGIN, ADMIN_ORIGIN)
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "PATCH")
+        .header(
+            header::ACCESS_CONTROL_REQUEST_HEADERS,
+            "content-type,x-zylara-admin-csrf",
+        )
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, _) = send(&env.app, preflight).await;
+    assert!(status.is_success(), "preflight status {status}");
+    let allowed_headers = headers
+        .get("access-control-allow-headers")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(allowed_headers.contains("x-zylara-admin-csrf"));
+
+    // Mutations require the per-session CSRF token and site Origin.
+    let quota_uri = format!("/v1/admin/users/{}/quota", user.user_id);
+    let quota_body = json!({ "monthlyLimitMicros": 1_000_000, "lowBalanceThresholdMicros": 0 });
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &quota_uri,
+            &quota_body,
+            &[("cookie", &cookie), ("origin", ADMIN_ORIGIN)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "invalid_admin_csrf");
+    let (status, _, _) = send(
+        &env.app,
+        patch_json_request(
+            &quota_uri,
+            &quota_body,
+            &[
+                ("cookie", &cookie),
+                ("origin", ADMIN_ORIGIN),
+                ("x-zylara-admin-csrf", "wrong"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let write_headers = admin_write_headers(&cookie, &csrf);
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(&quota_uri, &quota_body, &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // Logout needs CSRF and revokes the session.
+    let (status, _, _) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/auth/logout",
+            &json!({}),
+            &[("cookie", &cookie), ("origin", ADMIN_ORIGIN)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, headers, _) = send(
+        &env.app,
+        post_json_request("/v1/admin/auth/logout", &json!({}), &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cookie_pair(&headers, "zyl_admin").ends_with("zyl_admin="));
+    let (status, _, _) = send(
+        &env.app,
+        get_request("/v1/admin/auth/session", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(headers.get(header::SET_COOKIE).is_some());
+}
+
+#[tokio::test]
+async fn admin_lockout_blocks_after_five_failures() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let creds = seed_admin(&env, "Owner").await;
+
+    for attempt in 0..5 {
+        let (status, _, _) = send(
+            &env.app,
+            post_json_request(
+                "/v1/admin/auth/login",
+                &json!({ "accessKey": creds.access_key, "totpCode": "000000" }),
+                &[("origin", ADMIN_ORIGIN), ("sec-fetch-site", "same-site")],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "failure #{attempt}");
+    }
+    let (status, _, _) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/auth/login",
+            &json!({ "accessKey": creds.access_key, "totpCode": "000000" }),
+            &[("origin", ADMIN_ORIGIN), ("sec-fetch-site", "same-site")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let row: (i32, Option<chrono::DateTime<Utc>>) =
+        sqlx::query_as("SELECT failed_attempts, locked_until FROM admin_users WHERE id = $1")
+            .bind(creds.id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(row.0, 5);
+    assert!(row.1.is_some(), "locked_until persisted");
+
+    // Operator unlock + fresh rate-limit window lets a valid two-key login in.
+    sqlx::query("DELETE FROM rate_limit_buckets")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE admin_users SET failed_attempts = 0, locked_until = NULL WHERE id = $1")
+        .bind(creds.id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let (_cookie, _csrf, payload) = admin_login_success(&env, &creds).await;
+    assert_eq!(payload["admin"]["id"], creds.id.to_string());
+}
+
+#[tokio::test]
+async fn admin_replay_and_reauth_protect_sensitive_actions() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let creds = seed_admin(&env, "Owner").await;
+    let user = bootstrap_user(&env, "admin-reauth-user@example.com").await;
+    let used_code = current_totp(&creds.totp_secret);
+    let (login_headers, login_status, login_body) = {
+        let (status, headers, body) = send(
+            &env.app,
+            post_json_request(
+                "/v1/admin/auth/login",
+                &json!({ "accessKey": creds.access_key, "totpCode": used_code }),
+                &[("origin", ADMIN_ORIGIN), ("sec-fetch-site", "same-site")],
+            ),
+        )
+        .await;
+        (headers, status, body)
+    };
+    assert_eq!(
+        login_status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&login_body)
+    );
+    assert!(cookie_pair(&login_headers, "zyl_admin").starts_with("zyl_admin=zyl_adm_s_"));
+
+    // Reusing the same TOTP step is rejected, even with the right access key.
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/auth/login",
+            &json!({ "accessKey": creds.access_key, "totpCode": used_code }),
+            &[("origin", ADMIN_ORIGIN), ("sec-fetch-site", "same-site")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(response_error_code(&body), "invalid_admin_credentials");
+
+    // Fresh TOTP step (simulated by rewinding last_step) gives a clean session.
+    rewind_admin_totp(&env, creds.id).await;
+    let (cookie, csrf, _) = admin_login_success(&env, &creds).await;
+
+    let write_headers = admin_write_headers(&cookie, &csrf);
+    sqlx::query(
+        "UPDATE admin_sessions SET reauth_at = now() - interval '10 minutes' WHERE admin_id = $1",
+    )
+    .bind(creds.id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let adjust_uri = format!("/v1/admin/users/{}/credits/adjust", user.user_id);
+    let adjust_body = json!({
+        "amountMicros": 1_000_000,
+        "reason": "Ajuste após reautenticação",
+        "idempotencyKey": "reauth-adjust-key-0001",
+    });
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(&adjust_uri, &adjust_body, &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_reauth_required");
+
+    // Fresh TOTP step (simulated by rewinding last_step) + both keys reauth.
+    rewind_admin_totp(&env, creds.id).await;
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/auth/reauth",
+            &json!({
+                "accessKey": creds.access_key,
+                "totpCode": current_totp(&creds.totp_secret),
+            }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let reauthed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reauthed["csrfToken"], csrf);
+
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(&adjust_uri, &adjust_body, &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let adjusted: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(adjusted["applied"], true);
+    assert_eq!(adjusted["wallet"]["balanceMicros"], 1_000_000);
+}
+
+#[tokio::test]
+async fn admin_manages_users_credits_quota_and_audit() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let creds = seed_admin(&env, "Owner").await;
+    let (cookie, csrf, _) = admin_login_success(&env, &creds).await;
+    let write_headers = admin_write_headers(&cookie, &csrf);
+    let user = bootstrap_user(&env, "alice-admin@example.com").await;
+    let user_id = user.user_id;
+
+    // Exact e-mail search returns only the masked address in the list.
+    let (status, _, body) = send(
+        &env.app,
+        get_request(
+            "/v1/admin/users?query=alice-admin%40example.com",
+            &[("cookie", &cookie)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let list: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["items"][0]["emailMasked"], "a***@example.com");
+    assert_eq!(list["items"][0]["name"], "Test User");
+    assert!(list["items"][0].get("email").is_none());
+
+    let detail_uri = format!("/v1/admin/users/{user_id}");
+    let (status, _, body) = send(&env.app, get_request(&detail_uri, &[("cookie", &cookie)])).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let detail: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(detail["user"]["email"], "alice-admin@example.com");
+    assert_eq!(detail["user"]["hasPassword"], true);
+
+    // Credit adjustment: positive, idempotent replay, rejected overdraft, debit.
+    let adjust_uri = format!("/v1/admin/users/{user_id}/credits/adjust");
+    let credit_body = json!({
+        "amountMicros": 5_000_000,
+        "reason": "Crédito promocional de teste",
+        "idempotencyKey": "admin-credit-adjust-0001",
+    });
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(&adjust_uri, &credit_body, &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let first: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(first["applied"], true);
+    assert_eq!(first["wallet"]["balanceMicros"], 5_000_000);
+
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(&adjust_uri, &credit_body, &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let replay: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(replay["applied"], false);
+    assert_eq!(replay["ledgerId"], first["ledgerId"]);
+
+    let overdraft = json!({
+        "amountMicros": -9_000_000,
+        "reason": "Débito acima do saldo",
+        "idempotencyKey": "admin-credit-adjust-0002",
+    });
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(&adjust_uri, &overdraft, &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "insufficient_available_credits");
+
+    let debit = json!({
+        "amountMicros": -1_000_000,
+        "reason": "Estorno administrativo de teste",
+        "idempotencyKey": "admin-credit-adjust-0003",
+    });
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(&adjust_uri, &debit, &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let debited: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(debited["wallet"]["balanceMicros"], 4_000_000);
+
+    let ledger_uri = format!("/v1/admin/users/{user_id}/ledger");
+    let (status, _, body) = send(&env.app, get_request(&ledger_uri, &[("cookie", &cookie)])).await;
+    assert_eq!(status, StatusCode::OK);
+    let ledger: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(ledger["items"].as_array().unwrap().len(), 2);
+    assert_eq!(ledger["items"][0]["kind"], "admin_adjustment");
+
+    // Quota override.
+    let quota_body = json!({
+        "monthlyLimitMicros": 2_000_000,
+        "lowBalanceThresholdMicros": 250_000,
+    });
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &format!("/v1/admin/users/{user_id}/quota"),
+            &quota_body,
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let quota: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(quota["quota"]["monthlyLimitMicros"], 2_000_000);
+
+    // Suspend blocks the user's existing session; reactivation allows login again.
+    let status_uri = format!("/v1/admin/users/{user_id}/status");
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &status_uri,
+            &json!({ "status": "suspended", "reason": "Verificação antifraude" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (status, _, _) = send(
+        &env.app,
+        get_request("/v1/account/overview", &[("cookie", &user.cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = send(
+        &env.app,
+        patch_json_request(
+            &status_uri,
+            &json!({ "status": "active", "reason": "Revisão concluída" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let _fresh_cookie = login_browser_session(&env, "alice-admin@example.com", "password123").await;
+
+    // Revoke API keys and sessions.
+    let _ = insert_active_api_key(&env, user_id).await;
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &format!("/v1/admin/users/{user_id}/revoke-api-keys"),
+            &json!({}),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let revoked: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(revoked["revoked"], 1);
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &format!("/v1/admin/users/{user_id}/revoke-sessions"),
+            &json!({}),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // Delete requires matching e-mail and scrubs PII; details become unavailable.
+    let delete_uri = format!("/v1/admin/users/{user_id}");
+    let (status, _, body) = send(
+        &env.app,
+        delete_json_request(
+            &delete_uri,
+            &json!({ "reason": "Solicitação do titular", "confirmEmail": "wrong@example.com" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response_error_code(&body), "invalid_confirmation");
+    let (status, _, body) = send(
+        &env.app,
+        delete_json_request(
+            &delete_uri,
+            &json!({
+                "reason": "Solicitação do titular",
+                "confirmEmail": "alice-admin@example.com",
+            }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (status, _, body) = send(&env.app, get_request(&detail_uri, &[("cookie", &cookie)])).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "user_deleted");
+    let row: (String, Option<String>) =
+        sqlx::query_as("SELECT status, email_enc FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(row.0, "deleted");
+    assert!(row.1.is_none());
+
+    // Audit trail captured the critical operations without raw secrets.
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/audit?perPage=100", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let audit: Value = serde_json::from_slice(&body).unwrap();
+    let actions: Vec<&str> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    for expected in [
+        "admin.auth.login",
+        "admin.credits.adjusted",
+        "admin.quota.updated",
+        "admin.user.status_changed",
+        "admin.user.api_keys_revoked",
+        "admin.user.sessions_revoked",
+        "admin.user.deleted",
+        "admin.user.viewed",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "audit action missing: {expected}"
+        );
+    }
+    let audit_text = serde_json::to_string(&audit).unwrap();
+    assert!(!audit_text.contains(&creds.access_key));
+    assert!(!audit_text.contains(&creds.totp_secret));
+    assert!(!audit_text.contains("alice-admin@example.com"));
+}
+
+#[tokio::test]
+async fn admin_model_and_provider_toggles_affect_gateway_and_ip_gate_returns_404() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let creds = seed_admin(&env, "Owner").await;
+    let (cookie, csrf, _) = admin_login_success(&env, &creds).await;
+    let write_headers = admin_write_headers(&cookie, &csrf);
+    let user = bootstrap_user(&env, "admin-models-user@example.com").await;
+    let api_key = insert_active_api_key(&env, user.user_id).await;
+
+    for (id, name) in [("gpt-toggle", "GPT Toggle"), ("gpt-keep", "GPT Keep")] {
+        sqlx::query(
+            "INSERT INTO upstream_models
+                (public_id, upstream, upstream_model, display_name, protocols, status, enabled, admin_enabled)
+             VALUES ($1, 'openai', $1, $2, ARRAY['openai-responses']::TEXT[], 'stable', TRUE, TRUE)",
+        )
+        .bind(id)
+        .bind(name)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO model_prices (public_id, cost) VALUES ($1, $2)")
+            .bind(id)
+            .bind(json!({ "input": 1.0, "output": 10.0 }))
+            .execute(&env.pool)
+            .await
+            .unwrap();
+    }
+
+    let api_headers = [("x-api-key", api_key.as_str())];
+    let (status, _, body) = send(&env.app, get_request("/v1/models", &api_headers)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let catalog: Value = serde_json::from_slice(&body).unwrap();
+    let ids: Vec<&str> = catalog["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|model| model["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"gpt-toggle") && ids.contains(&"gpt-keep"));
+
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/models", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let admin_models: Value = serde_json::from_slice(&body).unwrap();
+    let toggle = admin_models["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["publicId"] == "gpt-toggle")
+        .unwrap();
+    assert_eq!(toggle["effectiveEnabled"], true);
+    assert_eq!(toggle["adminEnabled"], true);
+
+    // Disabling a model removes it from the runtime registry immediately.
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            "/v1/admin/models/availability",
+            &json!({ "publicId": "gpt-toggle", "enabled": false, "reason": "Manutenção" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (status, _, body) = send(&env.app, get_request("/v1/models", &api_headers)).await;
+    assert_eq!(status, StatusCode::OK);
+    let catalog: Value = serde_json::from_slice(&body).unwrap();
+    let ids: Vec<&str> = catalog["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|model| model["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["gpt-keep"]);
+
+    let inference_body = json!({
+        "model": "gpt-toggle",
+        "input": "hello",
+    });
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request("/v1/responses", &inference_body, &api_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(response_error_code(&body), "model_not_found");
+
+    // Simulating the sync job updating `enabled` never touches `admin_enabled`.
+    sqlx::query("UPDATE upstream_models SET enabled = TRUE, synced_at = now() WHERE public_id = 'gpt-toggle'")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let admin_flag: (bool,) =
+        sqlx::query_as("SELECT admin_enabled FROM upstream_models WHERE public_id = 'gpt-toggle'")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(!admin_flag.0);
+
+    // Provider kill switch: listed as disabled and rejected before any hold.
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            "/v1/admin/providers/availability",
+            &json!({ "upstream": "openai", "enabled": false, "reason": "Incidente" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (status, _, body) = send(&env.app, get_request("/v1/models", &api_headers)).await;
+    assert_eq!(status, StatusCode::OK);
+    let catalog: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(catalog["data"][0]["id"], "gpt-keep");
+    assert_eq!(catalog["data"][0]["status"], "disabled");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/responses",
+            &json!({ "model": "gpt-keep", "input": "hello" }),
+            &api_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response_error_code(&body), "model_unavailable");
+
+    // A provider disabled in upstreams.toml cannot be enabled from the console.
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            "/v1/admin/providers/availability",
+            &json!({ "upstream": "google", "enabled": true }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "provider_disabled_in_config");
+
+    let (status, _, _) = send(
+        &env.app,
+        patch_json_request(
+            "/v1/admin/providers/availability",
+            &json!({ "upstream": "openai", "enabled": true }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Optional network gate hides every admin route from unauthorised peers.
+    let mut restricted_config = (*env.state.config).clone();
+    restricted_config.admin_allowed_cidrs = vec!["10.0.0.0/8".parse().expect("cidr")];
+    let restricted_state = AppState::with_http(
+        env.pool.clone(),
+        restricted_config,
+        env.mailer.clone(),
+        default_http_client(),
+    );
+    let restricted_app = zylara_api::build_router(restricted_state);
+    let (status, _, _) = send(
+        &restricted_app,
+        post_json_request(
+            "/v1/admin/auth/login",
+            &json!({ "accessKey": creds.access_key, "totpCode": current_totp(&creds.totp_secret) }),
+            &[("origin", ADMIN_ORIGIN), ("sec-fetch-site", "same-site")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[allow(dead_code)]

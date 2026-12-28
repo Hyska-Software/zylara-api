@@ -22,8 +22,7 @@ use crate::credits::holds::{
 use crate::credits::quota::load_wallet_snapshot;
 use crate::error::{ApiError, ApiResult};
 use crate::inference::upstream::{
-    apply_request_plan, build_upstream_url, ensure_upstream_enabled, is_stream, target_for,
-    UpstreamTarget,
+    apply_request_plan, build_upstream_url, is_stream, target_for, UpstreamTarget,
 };
 use crate::inference::usage_parse::{
     estimate_input_tokens, fallback_usage, min_output_tokens, requested_max_output,
@@ -465,7 +464,13 @@ async fn proxy_inner(
             format!("Modelo desconhecido: {model_id}"),
         )
     })?;
-    ensure_upstream_enabled(state, &model.upstream)?;
+    if !registry.upstream_enabled(&state.config, &model.upstream) {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "model_unavailable",
+            format!("O provedor {} está desativado no gateway.", model.upstream),
+        ));
+    }
     if !model.supports_protocol(protocol.as_str()) {
         return Err(ApiError::bad_request(
             "protocol_not_supported",

@@ -164,6 +164,20 @@ pub struct Config {
     pub login_rpm: u32,
     pub oauth_rpm: u32,
     pub mutation_rpm: u32,
+    /// Máximo de falhas de login admin por IP e por prefixo de chave na janela.
+    pub admin_login_max_attempts: u32,
+    /// Janela (segundos) do rate limit de login admin.
+    pub admin_login_window_secs: i64,
+    /// Tempo de bloqueio persistido após esgotar as tentativas de um admin.
+    pub admin_lockout_secs: i64,
+    /// Inatividade máxima de uma sessão admin antes de expirar.
+    pub admin_session_idle_secs: i64,
+    /// Validade absoluta de uma sessão admin.
+    pub admin_session_absolute_secs: i64,
+    /// Janela em que uma reautenticação recente autoriza ações críticas.
+    pub admin_reauth_secs: i64,
+    /// Redes autorizadas a alcançar `/v1/admin/*`; vazio libera qualquer IP.
+    pub admin_allowed_cidrs: Vec<IpNet>,
     pub streaming_idle_timeout_secs: u64,
     pub streaming_total_timeout_secs: u64,
     pub non_streaming_timeout_secs: u64,
@@ -297,7 +311,7 @@ fn same_origin_str(left: &url::Url, right: &url::Url) -> bool {
         && left.port_or_known_default() == right.port_or_known_default()
 }
 
-fn parse_cidrs(raw: Option<String>) -> Result<Vec<IpNet>> {
+fn parse_cidrs_named(name: &str, raw: Option<String>) -> Result<Vec<IpNet>> {
     let mut cidrs = Vec::new();
     let Some(raw) = raw else {
         return Ok(cidrs);
@@ -309,10 +323,14 @@ fn parse_cidrs(raw: Option<String>) -> Result<Vec<IpNet>> {
     {
         let net: IpNet = part
             .parse()
-            .with_context(|| format!("TRUSTED_PROXY_CIDRS inválido: `{part}`"))?;
+            .with_context(|| format!("{name} inválido: `{part}`"))?;
         cidrs.push(net);
     }
     Ok(cidrs)
+}
+
+fn parse_cidrs(raw: Option<String>) -> Result<Vec<IpNet>> {
+    parse_cidrs_named("TRUSTED_PROXY_CIDRS", raw)
 }
 
 /// Requires exactly one `sslmode=verify-full` query parameter; duplicated or
@@ -374,6 +392,14 @@ impl Config {
         let environment = Environment::from_env();
         let smtp_security = parse_smtp_security(&env_or("SMTP_SECURITY", "none"))?;
         let trusted_proxy_cidrs = parse_cidrs(env_non_empty("TRUSTED_PROXY_CIDRS"))?;
+        let admin_allowed_cidrs =
+            parse_cidrs_named("ADMIN_ALLOWED_CIDRS", env_non_empty("ADMIN_ALLOWED_CIDRS"))?;
+        let admin_login_max_attempts = env_u32("ADMIN_LOGIN_MAX_ATTEMPTS", 5);
+        let admin_login_window_secs = env_i64("ADMIN_LOGIN_WINDOW_SECS", 900);
+        let admin_lockout_secs = env_i64("ADMIN_LOCKOUT_SECS", 900);
+        let admin_session_idle_secs = env_i64("ADMIN_SESSION_IDLE_SECS", 900);
+        let admin_session_absolute_secs = env_i64("ADMIN_SESSION_ABSOLUTE_SECS", 8 * 60 * 60);
+        let admin_reauth_secs = env_i64("ADMIN_REAUTH_SECS", 300);
         let price_max_change_factor = env_non_empty("PRICE_MAX_CHANGE_FACTOR")
             .map(|raw| raw.parse::<f64>())
             .transpose()
@@ -465,6 +491,13 @@ impl Config {
             login_rpm: env_u32("LOGIN_RPM", 30),
             oauth_rpm: env_u32("OAUTH_RPM", 60),
             mutation_rpm: env_u32("MUTATION_RPM", 60),
+            admin_login_max_attempts,
+            admin_login_window_secs,
+            admin_lockout_secs,
+            admin_session_idle_secs,
+            admin_session_absolute_secs,
+            admin_reauth_secs,
+            admin_allowed_cidrs,
             streaming_idle_timeout_secs: env_u64("STREAMING_IDLE_TIMEOUT_SECS", 120),
             streaming_total_timeout_secs: env_u64("STREAMING_TOTAL_TIMEOUT_SECS", 1800),
             non_streaming_timeout_secs: env_u64("NON_STREAMING_TIMEOUT_SECS", 120),
@@ -492,7 +525,40 @@ impl Config {
         }
     }
 
+    fn validate_admin(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.admin_login_max_attempts > 0,
+            "ADMIN_LOGIN_MAX_ATTEMPTS precisa ser maior que zero"
+        );
+        anyhow::ensure!(
+            self.admin_login_window_secs > 0,
+            "ADMIN_LOGIN_WINDOW_SECS precisa ser maior que zero"
+        );
+        anyhow::ensure!(
+            self.admin_lockout_secs > 0,
+            "ADMIN_LOCKOUT_SECS precisa ser maior que zero"
+        );
+        anyhow::ensure!(
+            self.admin_session_idle_secs > 0,
+            "ADMIN_SESSION_IDLE_SECS precisa ser maior que zero"
+        );
+        anyhow::ensure!(
+            self.admin_session_absolute_secs >= self.admin_session_idle_secs,
+            "ADMIN_SESSION_ABSOLUTE_SECS precisa ser maior ou igual a ADMIN_SESSION_IDLE_SECS"
+        );
+        anyhow::ensure!(
+            self.admin_session_absolute_secs <= 24 * 60 * 60,
+            "ADMIN_SESSION_ABSOLUTE_SECS não pode passar de 24 horas"
+        );
+        anyhow::ensure!(
+            self.admin_reauth_secs > 0 && self.admin_reauth_secs <= self.admin_session_idle_secs,
+            "ADMIN_REAUTH_SECS precisa estar entre 1 e ADMIN_SESSION_IDLE_SECS"
+        );
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
+        self.validate_admin()?;
         if !self.is_production() {
             return Ok(());
         }
@@ -687,6 +753,13 @@ impl Config {
             login_rpm: 300,
             oauth_rpm: 600,
             mutation_rpm: 600,
+            admin_login_max_attempts: 5,
+            admin_login_window_secs: 900,
+            admin_lockout_secs: 900,
+            admin_session_idle_secs: 900,
+            admin_session_absolute_secs: 8 * 60 * 60,
+            admin_reauth_secs: 300,
+            admin_allowed_cidrs: Vec::new(),
             streaming_idle_timeout_secs: 120,
             streaming_total_timeout_secs: 1800,
             non_streaming_timeout_secs: 120,
@@ -816,6 +889,27 @@ api_key_env = "A"
         let upstreams = load_upstreams(Some(&path)).expect("valid config");
         assert!(upstreams[0].enabled);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn admin_timing_defaults_are_consistent_and_reject_inverted_windows() {
+        let mut config = Config::for_tests(
+            "http://localhost:8080",
+            "postgres://test",
+            Vec::new(),
+            HashMap::new(),
+        );
+        assert_eq!(config.admin_login_max_attempts, 5);
+        assert_eq!(config.admin_session_idle_secs, 900);
+        assert_eq!(config.admin_session_absolute_secs, 28_800);
+        assert_eq!(config.admin_reauth_secs, 300);
+        assert!(config.validate_admin().is_ok());
+
+        config.admin_reauth_secs = config.admin_session_idle_secs + 1;
+        assert!(config.validate_admin().is_err());
+        config.admin_reauth_secs = 300;
+        config.admin_session_absolute_secs = 60;
+        assert!(config.validate_admin().is_err());
     }
 
     #[test]

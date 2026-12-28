@@ -168,7 +168,7 @@ pub struct QuotaPatch {
     pub low_balance_threshold_micros: Option<i64>,
 }
 
-fn validate_limit(name: &str, value: Option<i64>) -> ApiResult<Option<i64>> {
+pub(crate) fn validate_limit(name: &str, value: Option<i64>) -> ApiResult<Option<i64>> {
     match value {
         None => Ok(None),
         Some(amount) if (0..=MAX_LIMIT_MICRO_USD).contains(&amount) => Ok(Some(amount)),
