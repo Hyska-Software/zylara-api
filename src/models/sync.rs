@@ -181,7 +181,7 @@ pub async fn sync_catalog(
     let has_keyed_upstream = config
         .upstreams
         .iter()
-        .any(|upstream| config.upstream_key(&upstream.id).is_some());
+        .any(|upstream| upstream.enabled && config.upstream_key(&upstream.id).is_some());
     let models_dev = if has_keyed_upstream {
         load_models_dev(http, config).await
     } else {
@@ -189,6 +189,10 @@ pub async fn sync_catalog(
     };
     let mut reports = Vec::new();
     for upstream in &config.upstreams {
+        if !upstream.enabled {
+            tracing::debug!(upstream = %upstream.id, "sync do catálogo ignorado: provedor desativado");
+            continue;
+        }
         let Some(api_key) = config.upstream_key(&upstream.id) else {
             tracing::debug!(upstream = %upstream.id, "sync do catálogo ignorado: API key ausente");
             continue;
@@ -389,6 +393,10 @@ pub async fn sync_prices(
     let models_dev = load_models_dev(http, config).await;
     let mut reports = Vec::new();
     for upstream in &config.upstreams {
+        if !upstream.enabled {
+            tracing::debug!(upstream = %upstream.id, "sync de preços ignorado: provedor desativado");
+            continue;
+        }
         let report = sync_prices_one(
             pool,
             upstream,

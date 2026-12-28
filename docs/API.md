@@ -46,8 +46,9 @@ Os endpoints abaixo aceitam **Bearer OAuth** (desktop) ou, no console do site, o
 | GET | `/v1/account/overview` | account:read | Conta + créditos + cota + `apiKeyConfigured` + `billingConfigured` |
 | PATCH | `/v1/account/quota` | account:write | `{monthlyLimitMicros: int\|null, lowBalanceThresholdMicros: int\|null}` → overview |
 | GET | `/v1/account/credits/ledger?beforeId=&limit=` | account:read | Movimentos: `{items:[{id,kind,amountMicros,balanceAfterMicros,referenceType,referenceId,metadata,createdAt}], nextCursor}` |
-| GET | `/v1/account/usage?from=&to=&model=&provider=&status=&cursor=&limit=` | usage:read | Histórico paginado (somente metadados/tokens/custo) |
-| GET | `/v1/account/usage/summary?from=&to=&model=&provider=&status=&groupBy=day\|model\|provider` | usage:read | `{totals:{requests,failedRequests,inputTokens,cacheReadTokens,cacheWriteTokens,outputTokens,costMicros}, groups:[{key,…}], groupBy, from, to}` |
+| GET | `/v1/account/usage?from=&to=&model=&provider=&status=&apiKeyId=&cursor=&limit=` | usage:read | Histórico paginado (metadados/tokens/custo + `apiKeyId`, `apiKeyName`, `apiKeyPrefix`, `apiKeyLastFour`) |
+| GET | `/v1/account/usage/summary?from=&to=&model=&provider=&status=&apiKeyId=&groupBy=hour\|day\|model\|provider\|apiKey` | usage:read | `{totals:{requests,failedRequests,inputTokens,cacheReadTokens,cacheWriteTokens,outputTokens,costMicros}, groups:[{key,…}], groupBy, from, to}` |
+| GET | `/v1/account/usage/facets` | usage:read | Opções usadas pela conta: `{models:[{id,requests}], providers:[{id,requests,enabled}], apiKeys:[{id,name,keyPrefix,lastFour,revoked}]}` (`providers` inclui os upstreams configurados, mesmo sem uso, com `enabled` indicando se estão ativos) |
 | GET | `/v1/account/api-keys` | keys:read | Lista chaves ativas mascaradas (inclui `expiresAt`) |
 | POST | `/v1/account/api-keys` | keys:write | `{name}` → `201 {key:{…}, secret:"zyl_sk_…"}` (segredo uma única vez; validade 365 dias) |
 | DELETE | `/v1/account/api-keys/{id}` | keys:write | Revoga a chave |
@@ -63,7 +64,7 @@ Os endpoints abaixo aceitam **Bearer OAuth** (desktop) ou, no console do site, o
   "billingConfigured": true
 }
 ```
-Dinheiro é sempre inteiro em `micro-USD` (1 USD = 1.000.000). Datas de filtro aceitam RFC3339, `YYYY-MM-DD` ou epoch em ms; `to` é exclusivo quando é data pura. `groupBy=day` agrupa por dia UTC. Cursor de uso é opaco (base64url).
+Dinheiro é sempre inteiro em `micro-USD` (1 USD = 1.000.000). Datas de filtro aceitam RFC3339, `YYYY-MM-DD` ou epoch em ms; `to` é exclusivo quando é data pura. `apiKeyId` é um UUID de API key da própria conta (inválido → `400 invalid_filter`). `groupBy=day` agrupa por dia UTC e `groupBy=hour` por hora UTC (`YYYY-MM-DDTHH:00:00Z`); `groupBy=apiKey` devolve o UUID da chave como `key` (string vazia quando o registro não tem chave). `facets` lista apenas opções presentes no uso da conta, incluindo API keys revogadas que tiveram uso. Cursor de uso é opaco (base64url).
 
 ## 3. Billing (Bearer OAuth, `account:write`)
 
@@ -103,6 +104,8 @@ Retorna apenas modelos habilitados com preço sincronizado:
 ```
 Cada modelo só aceita os protocolos listados em `protocols`. O id público é o id retornado pela API; o gateway mapeia para `upstream_model` internamente. Se o catálogo nunca foi sincronizado → `503 {"error":{"code":"catalog_not_ready",…}}`.
 
+Provedores upstream podem ser desativados em `config/upstreams.toml` (`enabled = false`; por padrão `google` e `moonshot` estão desativados). Os modelos já sincronizados desses provedores continuam em `GET /v1/models`, porém com `status: "disabled"` (os clientes devem exibi-los como desativados e impedir a seleção). O sync de catálogo e de preços ignora provedores desativados.
+
 A lista de modelos (disponibilidade) vem da API oficial de modelos de cada upstream; preços e capacidades vêm do catálogo público **models.dev** — o mesmo usado pelo app para os provedores — com fallback para `cost`/`pricing` inline da resposta oficial. Um modelo só aparece quando tem preço resolvido.
 
 ### Rotas de inferência (API key, streaming SSE e não-streaming)
@@ -140,7 +143,7 @@ Cada rota usa o envelope do seu protocolo, sempre com um código estável:
 - Anthropic: `{"type":"error","error":{"type":"<code>","code":"<code>","message":"…","details"?:…}}`
 - Google: `{"error":{"code":<http>,"message":"…","status":"<code>","details"?:…}}`
 
-Códigos: `invalid_api_key` (401), `insufficient_credits` (402, `details.requiredMicros/availableMicros`), `quota_exceeded` (402, `details.resetAt`), `invalid_request`/`bad_request` (400), `protocol_not_supported` (400), `model_not_found` (404), `model_unavailable` (404/503), `catalog_not_ready` (503), `rate_limited` (429), `request_too_large` (413), `upstream_unavailable` (502/504). Erros 4xx/5xx do upstream antes do stream liberam o hold e não custam créditos.
+Códigos: `invalid_api_key` (401), `insufficient_credits` (402, `details.requiredMicros/availableMicros`), `quota_exceeded` (402, `details.resetAt`), `invalid_request`/`bad_request` (400), `protocol_not_supported` (400), `model_not_found` (404), `model_unavailable` (404/503; também 503 quando o provedor upstream do modelo está desativado, sem abrir hold nem cobrar), `catalog_not_ready` (503), `rate_limited` (429), `request_too_large` (413), `upstream_unavailable` (502/504). Erros 4xx/5xx do upstream antes do stream liberam o hold e não custam créditos.
 
 Limites: corpo de inferência até 25 MB; formulários web/OAuth até 64 KB; JSON de conta/billing até 256 KB; webhook Stripe até 2 MB; rate limit compartilhado em Postgres por API key (`INFERENCE_RPM`, padrão 120/min; `/v1/models` tem limite mais folgado), limite de concorrência (`INFERENCE_CONCURRENCY`, padrão 64), timeout total de resposta não-stream (`NON_STREAMING_TIMEOUT_SECS`, padrão 120 s), limite de 32 MB para respostas não-stream, `model` limitado a 200 caracteres e respostas de inferência com `Cache-Control: no-store`. Logs (console e `active_logs`) são estruturados e sanitizados: registram request id, método, path sem query string, status, latência, ator (`userId`/`apiKeyId`), `errorCode`, upstream/modelo e metadados de uso; IP e User-Agent só como hash. Nunca registram prompts, respostas, corpos, cookies, headers de autorização, query strings sensíveis, e-mails nem chaves; mensagens são redigidas/truncadas. `active_logs` tem retenção configurável (`ACTIVE_LOG_RETENTION_DAYS`, padrão 30 dias) e limpeza horária. Respostas sensíveis usam `Cache-Control: no-store`; páginas HTML enviam CSP, `frame-ancestors 'none'`, `nosniff`, `Referrer-Policy: no-referrer` e HSTS sob HTTPS.
 

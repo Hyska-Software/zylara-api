@@ -1,6 +1,8 @@
 //! Usage tracking queries: paginated metadata-only request history and
 //! aggregated summaries with filters (period, model, upstream provider, status).
 
+use std::collections::{HashMap, HashSet};
+
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
@@ -13,6 +15,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::auth::require_account_read;
+use crate::config::UpstreamConfig;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
@@ -30,6 +33,8 @@ pub struct UsageQuery {
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
+    pub api_key_id: Option<String>,
+    #[serde(default)]
     pub limit: Option<i64>,
     #[serde(default)]
     pub cursor: Option<String>,
@@ -44,6 +49,55 @@ struct Filters {
     model: Option<String>,
     provider: Option<String>,
     status: Option<String>,
+    api_key_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageGroupBy {
+    Hour,
+    Day,
+    Model,
+    Provider,
+    ApiKey,
+}
+
+impl UsageGroupBy {
+    fn key_expression(self) -> &'static str {
+        match self {
+            Self::Hour => {
+                r#"to_char(date_trunc('hour', u.created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD"T"HH24:00:00"Z"')"#
+            }
+            Self::Day => "to_char(u.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')",
+            Self::Model => "u.model_id",
+            Self::Provider => "u.upstream",
+            Self::ApiKey => "COALESCE(u.api_key_id::text, '')",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Hour => "hour",
+            Self::Day => "day",
+            Self::Model => "model",
+            Self::Provider => "provider",
+            Self::ApiKey => "apiKey",
+        }
+    }
+}
+
+fn parse_group_by(raw: &str) -> ApiResult<Option<UsageGroupBy>> {
+    match raw {
+        "" => Ok(None),
+        "hour" => Ok(Some(UsageGroupBy::Hour)),
+        "day" => Ok(Some(UsageGroupBy::Day)),
+        "model" => Ok(Some(UsageGroupBy::Model)),
+        "provider" => Ok(Some(UsageGroupBy::Provider)),
+        "apiKey" => Ok(Some(UsageGroupBy::ApiKey)),
+        other => Err(ApiError::bad_request(
+            "invalid_group_by",
+            format!("groupBy inválido: {other} (use hour, day, model, provider ou apiKey)."),
+        )),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +177,16 @@ fn parse_filters(query: &UsageQuery) -> ApiResult<Filters> {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string),
+        api_key_id: query
+            .api_key_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                Uuid::parse_str(value)
+                    .map_err(|_| ApiError::bad_request("invalid_filter", "apiKeyId inválido."))
+            })
+            .transpose()?,
     })
 }
 
@@ -155,6 +219,10 @@ pub struct UsageItem {
     pub model_id: String,
     pub upstream_provider: String,
     pub protocol: String,
+    pub api_key_id: Option<Uuid>,
+    pub api_key_name: Option<String>,
+    pub api_key_prefix: Option<String>,
+    pub api_key_last_four: Option<String>,
     pub status: String,
     pub input_tokens: i64,
     pub cache_read_tokens: i64,
@@ -224,19 +292,23 @@ pub async fn list_usage(
     let cursor_time = cursor.as_ref().map(|cursor| cursor.created_at);
     let cursor_id = cursor.as_ref().map(|cursor| cursor.id);
     let rows = sqlx::query(
-        "SELECT id, request_id, model_id, upstream, protocol, status,
-                input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
-                cost_micro_usd, usage_estimated, latency_ms, ttft_ms, error_code, created_at
-           FROM usage_records
-          WHERE user_id = $1
-            AND ($2::timestamptz IS NULL OR created_at >= $2)
-            AND ($3::timestamptz IS NULL OR created_at < $3)
-            AND ($4::text IS NULL OR model_id = $4)
-            AND ($5::text IS NULL OR upstream = $5)
-            AND ($6::text IS NULL OR status = $6)
-            AND ($7::timestamptz IS NULL OR (created_at, id) < ($7::timestamptz, $8::uuid))
-          ORDER BY created_at DESC, id DESC
-          LIMIT $9",
+        "SELECT u.id, u.request_id, u.model_id, u.upstream, u.protocol, u.status,
+                u.input_tokens, u.cache_read_tokens, u.cache_write_tokens, u.output_tokens,
+                u.cost_micro_usd, u.usage_estimated, u.latency_ms, u.ttft_ms, u.error_code, u.created_at,
+                u.api_key_id, k.name AS api_key_name, k.key_prefix AS api_key_prefix,
+                k.last_four AS api_key_last_four
+           FROM usage_records u
+           LEFT JOIN api_keys k ON k.id = u.api_key_id AND k.user_id = u.user_id
+          WHERE u.user_id = $1
+            AND ($2::timestamptz IS NULL OR u.created_at >= $2)
+            AND ($3::timestamptz IS NULL OR u.created_at < $3)
+            AND ($4::text IS NULL OR u.model_id = $4)
+            AND ($5::text IS NULL OR u.upstream = $5)
+            AND ($6::text IS NULL OR u.status = $6)
+            AND ($7::uuid IS NULL OR u.api_key_id = $7)
+            AND ($8::timestamptz IS NULL OR (u.created_at, u.id) < ($8::timestamptz, $9::uuid))
+          ORDER BY u.created_at DESC, u.id DESC
+          LIMIT $10",
     )
     .bind(auth.user_id)
     .bind(filters.from)
@@ -244,6 +316,7 @@ pub async fn list_usage(
     .bind(&filters.model)
     .bind(&filters.provider)
     .bind(&filters.status)
+    .bind(filters.api_key_id)
     .bind(cursor_time)
     .bind(cursor_id)
     .bind(limit + 1)
@@ -258,6 +331,10 @@ pub async fn list_usage(
             model_id: row.get("model_id"),
             upstream_provider: row.get("upstream"),
             protocol: row.get("protocol"),
+            api_key_id: row.get("api_key_id"),
+            api_key_name: row.get("api_key_name"),
+            api_key_prefix: row.get("api_key_prefix"),
+            api_key_last_four: row.get("api_key_last_four"),
             status: row.get("status"),
             input_tokens: row.get("input_tokens"),
             cache_read_tokens: row.get("cache_read_tokens"),
@@ -283,13 +360,70 @@ pub async fn list_usage(
 }
 
 const TOTALS_SELECT: &str = "SELECT COUNT(*)::BIGINT AS requests,
-        COUNT(*) FILTER (WHERE status = 'error')::BIGINT AS failed_requests,
-        COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
-        COALESCE(SUM(cache_read_tokens), 0)::BIGINT AS cache_read_tokens,
-        COALESCE(SUM(cache_write_tokens), 0)::BIGINT AS cache_write_tokens,
-        COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
-        COALESCE(SUM(cost_micro_usd), 0)::BIGINT AS cost_micro_usd
-   FROM usage_records";
+        COUNT(*) FILTER (WHERE u.status = 'error')::BIGINT AS failed_requests,
+        COALESCE(SUM(u.input_tokens), 0)::BIGINT AS input_tokens,
+        COALESCE(SUM(u.cache_read_tokens), 0)::BIGINT AS cache_read_tokens,
+        COALESCE(SUM(u.cache_write_tokens), 0)::BIGINT AS cache_write_tokens,
+        COALESCE(SUM(u.output_tokens), 0)::BIGINT AS output_tokens,
+        COALESCE(SUM(u.cost_micro_usd), 0)::BIGINT AS cost_micro_usd
+   FROM usage_records u";
+
+async fn fetch_usage_groups(
+    pool: &sqlx::PgPool,
+    user_id: Uuid,
+    filters: &Filters,
+    key_expr: &str,
+) -> ApiResult<Vec<Value>> {
+    let groups_sql = format!(
+        "SELECT {key_expr} AS key,
+                COUNT(*)::BIGINT AS requests,
+                COUNT(*) FILTER (WHERE u.status = 'error')::BIGINT AS failed_requests,
+                COALESCE(SUM(u.input_tokens), 0)::BIGINT AS input_tokens,
+                COALESCE(SUM(u.cache_read_tokens), 0)::BIGINT AS cache_read_tokens,
+                COALESCE(SUM(u.cache_write_tokens), 0)::BIGINT AS cache_write_tokens,
+                COALESCE(SUM(u.output_tokens), 0)::BIGINT AS output_tokens,
+                COALESCE(SUM(u.cost_micro_usd), 0)::BIGINT AS cost_micro_usd
+           FROM usage_records u
+          WHERE u.user_id = $1
+            AND ($2::timestamptz IS NULL OR u.created_at >= $2)
+            AND ($3::timestamptz IS NULL OR u.created_at < $3)
+            AND ($4::text IS NULL OR u.model_id = $4)
+            AND ($5::text IS NULL OR u.upstream = $5)
+            AND ($6::text IS NULL OR u.status = $6)
+            AND ($7::uuid IS NULL OR u.api_key_id = $7)
+          GROUP BY 1
+          ORDER BY 1"
+    );
+    let rows = sqlx::query(&groups_sql)
+        .bind(user_id)
+        .bind(filters.from)
+        .bind(filters.to)
+        .bind(&filters.model)
+        .bind(&filters.provider)
+        .bind(&filters.status)
+        .bind(filters.api_key_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    rows.iter()
+        .map(|row| {
+            let totals = totals_from_row(row)?;
+            let key: String = row
+                .try_get("key")
+                .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+            Ok(json!({
+                "key": key,
+                "requests": totals.requests,
+                "failedRequests": totals.failed_requests,
+                "inputTokens": totals.input_tokens,
+                "cacheReadTokens": totals.cache_read_tokens,
+                "cacheWriteTokens": totals.cache_write_tokens,
+                "outputTokens": totals.output_tokens,
+                "costMicros": totals.cost_micros,
+            }))
+        })
+        .collect::<ApiResult<Vec<Value>>>()
+}
 
 /// `GET /v1/account/usage/summary`.
 pub async fn usage_summary(
@@ -299,15 +433,17 @@ pub async fn usage_summary(
 ) -> ApiResult<Json<Value>> {
     let auth = require_account_read(&state, &headers, "usage:read").await?;
     let filters = parse_filters(&query)?;
+    let group_by = parse_group_by(query.group_by.as_deref().unwrap_or(""))?;
 
     let totals_sql = format!(
         "{TOTALS_SELECT}
-          WHERE user_id = $1
-            AND ($2::timestamptz IS NULL OR created_at >= $2)
-            AND ($3::timestamptz IS NULL OR created_at < $3)
-            AND ($4::text IS NULL OR model_id = $4)
-            AND ($5::text IS NULL OR upstream = $5)
-            AND ($6::text IS NULL OR status = $6)"
+          WHERE u.user_id = $1
+            AND ($2::timestamptz IS NULL OR u.created_at >= $2)
+            AND ($3::timestamptz IS NULL OR u.created_at < $3)
+            AND ($4::text IS NULL OR u.model_id = $4)
+            AND ($5::text IS NULL OR u.upstream = $5)
+            AND ($6::text IS NULL OR u.status = $6)
+            AND ($7::uuid IS NULL OR u.api_key_id = $7)"
     );
     let totals_row = sqlx::query(&totals_sql)
         .bind(auth.user_id)
@@ -316,83 +452,139 @@ pub async fn usage_summary(
         .bind(&filters.model)
         .bind(&filters.provider)
         .bind(&filters.status)
+        .bind(filters.api_key_id)
         .fetch_one(&state.pool)
         .await
         .map_err(|error| ApiError::internal(format!("db: {error}")))?;
     let totals = totals_from_row(&totals_row)?;
 
-    let group_by = query.group_by.as_deref().unwrap_or("");
-    let key_expression = match group_by {
-        "day" => Some("to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')"),
-        "model" => Some("model_id"),
-        "provider" => Some("upstream"),
-        "" => None,
-        other => {
-            return Err(ApiError::bad_request(
-                "invalid_group_by",
-                format!("groupBy inválido: {other} (use day, model ou provider)."),
-            ))
+    let groups = match group_by {
+        Some(kind) => {
+            fetch_usage_groups(&state.pool, auth.user_id, &filters, kind.key_expression()).await?
         }
-    };
-
-    let groups: Vec<Value> = if let Some(key_expr) = key_expression {
-        let groups_sql = format!(
-            "SELECT {key_expr} AS key,
-                    COUNT(*)::BIGINT AS requests,
-                    COUNT(*) FILTER (WHERE status = 'error')::BIGINT AS failed_requests,
-                    COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
-                    COALESCE(SUM(cache_read_tokens), 0)::BIGINT AS cache_read_tokens,
-                    COALESCE(SUM(cache_write_tokens), 0)::BIGINT AS cache_write_tokens,
-                    COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
-                    COALESCE(SUM(cost_micro_usd), 0)::BIGINT AS cost_micro_usd
-               FROM usage_records
-              WHERE user_id = $1
-                AND ($2::timestamptz IS NULL OR created_at >= $2)
-                AND ($3::timestamptz IS NULL OR created_at < $3)
-                AND ($4::text IS NULL OR model_id = $4)
-                AND ($5::text IS NULL OR upstream = $5)
-                AND ($6::text IS NULL OR status = $6)
-              GROUP BY 1
-              ORDER BY 1"
-        );
-        let rows = sqlx::query(&groups_sql)
-            .bind(auth.user_id)
-            .bind(filters.from)
-            .bind(filters.to)
-            .bind(&filters.model)
-            .bind(&filters.provider)
-            .bind(&filters.status)
-            .fetch_all(&state.pool)
-            .await
-            .map_err(|error| ApiError::internal(format!("db: {error}")))?;
-        rows.iter()
-            .map(|row| {
-                let totals = totals_from_row(row)?;
-                let key: String = row
-                    .try_get("key")
-                    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
-                Ok(json!({
-                    "key": key,
-                    "requests": totals.requests,
-                    "failedRequests": totals.failed_requests,
-                    "inputTokens": totals.input_tokens,
-                    "cacheReadTokens": totals.cache_read_tokens,
-                    "cacheWriteTokens": totals.cache_write_tokens,
-                    "outputTokens": totals.output_tokens,
-                    "costMicros": totals.cost_micros,
-                }))
-            })
-            .collect::<ApiResult<Vec<Value>>>()?
-    } else {
-        Vec::new()
+        None => Vec::new(),
     };
 
     Ok(Json(json!({
         "totals": totals,
         "groups": groups,
-        "groupBy": if group_by.is_empty() { Value::Null } else { json!(group_by) },
+        "groupBy": group_by.map(|kind| json!(kind.as_str())).unwrap_or(Value::Null),
         "from": filters.from,
         "to": filters.to,
+    })))
+}
+
+/// Configured upstreams come first (with their live enabled flag, even when
+/// they have no usage yet); historical providers missing from the config stay
+/// listed as disabled.
+fn provider_facets(
+    configured: &[UpstreamConfig],
+    usage_counts: &HashMap<String, i64>,
+) -> Vec<Value> {
+    let mut providers = Vec::new();
+    let mut seen = HashSet::new();
+    for upstream in configured {
+        providers.push(json!({
+            "id": upstream.id,
+            "requests": usage_counts.get(&upstream.id).copied().unwrap_or(0),
+            "enabled": upstream.enabled,
+        }));
+        seen.insert(upstream.id.clone());
+    }
+    let mut extra: Vec<(String, i64)> = usage_counts
+        .iter()
+        .filter(|(id, _)| !seen.contains(id.as_str()))
+        .map(|(id, requests)| (id.clone(), *requests))
+        .collect();
+    extra.sort_by(|a, b| a.0.cmp(&b.0));
+    for (id, requests) in extra {
+        providers.push(json!({ "id": id, "requests": requests, "enabled": false }));
+    }
+    providers
+}
+
+/// `GET /v1/account/usage/facets` — distinct filter options present in the
+/// account's own usage history (used models/providers and API keys with usage,
+/// including revoked keys so historical filters remain selectable).
+pub async fn usage_facets(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let auth = require_account_read(&state, &headers, "usage:read").await?;
+
+    let model_rows = sqlx::query(
+        "SELECT model_id, COUNT(*)::BIGINT AS requests
+           FROM usage_records
+          WHERE user_id = $1
+          GROUP BY model_id
+          ORDER BY requests DESC, model_id ASC",
+    )
+    .bind(auth.user_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    let models: Vec<Value> = model_rows
+        .iter()
+        .map(|row| {
+            let id: String = row.get("model_id");
+            let requests: i64 = row.get("requests");
+            json!({ "id": id, "requests": requests })
+        })
+        .collect();
+
+    let provider_rows = sqlx::query(
+        "SELECT upstream, COUNT(*)::BIGINT AS requests
+           FROM usage_records
+          WHERE user_id = $1
+          GROUP BY upstream",
+    )
+    .bind(auth.user_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    let provider_counts: HashMap<String, i64> = provider_rows
+        .iter()
+        .map(|row| (row.get("upstream"), row.get("requests")))
+        .collect();
+    let providers = provider_facets(&state.config.upstreams, &provider_counts);
+
+    let key_rows = sqlx::query(
+        "SELECT k.id, k.name, k.key_prefix, k.last_four,
+                (k.revoked_at IS NOT NULL) AS revoked
+           FROM api_keys k
+          WHERE k.user_id = $1
+            AND EXISTS (
+                SELECT 1 FROM usage_records u
+                 WHERE u.user_id = $1 AND u.api_key_id = k.id
+            )
+          ORDER BY revoked ASC, k.name ASC, k.id ASC",
+    )
+    .bind(auth.user_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    let api_keys: Vec<Value> = key_rows
+        .iter()
+        .map(|row| {
+            let id: Uuid = row.get("id");
+            let name: String = row.get("name");
+            let key_prefix: String = row.get("key_prefix");
+            let last_four: String = row.get("last_four");
+            let revoked: bool = row.get("revoked");
+            json!({
+                "id": id,
+                "name": name,
+                "keyPrefix": key_prefix,
+                "lastFour": last_four,
+                "revoked": revoked,
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "models": models,
+        "providers": providers,
+        "apiKeys": api_keys,
     })))
 }
 
@@ -435,5 +627,54 @@ mod tests {
             ..Default::default()
         };
         assert!(parse_filters(&too_long).is_err());
+    }
+
+    #[test]
+    fn parses_usage_group_by_values() {
+        assert_eq!(parse_group_by("").unwrap(), None);
+        assert_eq!(parse_group_by("hour").unwrap(), Some(UsageGroupBy::Hour));
+        assert_eq!(parse_group_by("day").unwrap(), Some(UsageGroupBy::Day));
+        assert_eq!(parse_group_by("model").unwrap(), Some(UsageGroupBy::Model));
+        assert_eq!(
+            parse_group_by("provider").unwrap(),
+            Some(UsageGroupBy::Provider)
+        );
+        assert_eq!(parse_group_by("apiKey").unwrap(), Some(UsageGroupBy::ApiKey));
+        assert!(parse_group_by("week").is_err());
+    }
+
+    #[test]
+    fn parses_api_key_filter_as_uuid() {
+        let id = Uuid::new_v4();
+        let valid = UsageQuery {
+            api_key_id: Some(id.to_string()),
+            ..Default::default()
+        };
+        assert_eq!(parse_filters(&valid).unwrap().api_key_id, Some(id));
+
+        let invalid = UsageQuery {
+            api_key_id: Some("not-a-uuid".into()),
+            ..Default::default()
+        };
+        assert!(parse_filters(&invalid).is_err());
+    }
+
+    #[test]
+    fn provider_facets_include_disabled_configured_upstreams() {
+        let upstream = |id: &str, enabled: bool| UpstreamConfig {
+            id: id.into(),
+            enabled,
+            protocol: "openai-chat".into(),
+            base_url: "https://example.test/v1".into(),
+            models_url: "https://example.test/v1/models".into(),
+            models_dev_provider: id.into(),
+            api_key_env: "KEY".into(),
+        };
+        let configured = vec![upstream("openai", true), upstream("google", false)];
+        let usage = HashMap::from([("openai".to_string(), 3), ("legacy".to_string(), 2)]);
+        let facets = provider_facets(&configured, &usage);
+        assert_eq!(facets[0], json!({ "id": "openai", "requests": 3, "enabled": true }));
+        assert_eq!(facets[1], json!({ "id": "google", "requests": 0, "enabled": false }));
+        assert_eq!(facets[2], json!({ "id": "legacy", "requests": 2, "enabled": false }));
     }
 }

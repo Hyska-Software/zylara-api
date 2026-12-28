@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 
+use crate::config::Config;
+
 /// Maximum billable amount accepted by the API in one request (US$ 10.000).
 pub const MAX_COST_MICRO_USD: i64 = 10_000_000_000;
 pub const MAX_LIMIT_MICRO_USD: i64 = 100_000_000_000;
@@ -381,7 +383,7 @@ pub struct ModelRow {
 }
 
 impl ModelRow {
-    pub fn to_public_json(&self) -> Value {
+    pub fn to_public_json(&self, upstream_enabled: bool) -> Value {
         let modalities = if self.modalities.is_object() {
             self.modalities.clone()
         } else {
@@ -391,6 +393,11 @@ impl ModelRow {
             self.reasoning_options.clone()
         } else {
             json!([])
+        };
+        let status = if upstream_enabled {
+            self.status.as_str()
+        } else {
+            "disabled"
         };
         json!({
             "id": self.public_id,
@@ -406,7 +413,7 @@ impl ModelRow {
             "cost": self.cost,
             "description": self.description,
             "tags": self.tags,
-            "status": self.status,
+            "status": status,
             "upstreamProvider": self.upstream,
         })
     }
@@ -496,8 +503,11 @@ impl ModelRegistry {
         self.models.is_empty()
     }
 
-    pub fn public_models_json(&self) -> Vec<Value> {
-        self.models.iter().map(ModelRow::to_public_json).collect()
+    pub fn public_models_json(&self, config: &Config) -> Vec<Value> {
+        self.models
+            .iter()
+            .map(|row| row.to_public_json(config.upstream_enabled(&row.upstream)))
+            .collect()
     }
 }
 

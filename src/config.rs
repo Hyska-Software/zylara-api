@@ -77,6 +77,10 @@ pub struct CreditPacksFile {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct UpstreamConfig {
     pub id: String,
+    /// Disabled upstreams stay configured (models are listed as disabled and
+    /// inference is rejected) but they are skipped by catalog/price sync.
+    #[serde(default = "default_upstream_enabled")]
+    pub enabled: bool,
     pub protocol: String,
     pub base_url: String,
     pub models_url: String,
@@ -85,6 +89,10 @@ pub struct UpstreamConfig {
     #[serde(default)]
     pub models_dev_provider: String,
     pub api_key_env: String,
+}
+
+fn default_upstream_enabled() -> bool {
+    true
 }
 
 /// Default models.dev bucket for an upstream id (`moonshot` is `moonshotai` there).
@@ -613,6 +621,11 @@ impl Config {
         self.upstreams.iter().find(|upstream| upstream.id == id)
     }
 
+    /// Whether an upstream is configured and enabled for inference and sync.
+    pub fn upstream_enabled(&self, id: &str) -> bool {
+        self.upstream(id).is_some_and(|upstream| upstream.enabled)
+    }
+
     pub fn upstream_key(&self, upstream_id: &str) -> Option<&str> {
         self.upstream_keys
             .get(upstream_id)
@@ -779,6 +792,30 @@ mod tests {
             buckets,
             vec!["openai", "anthropic", "google", "deepseek", "moonshotai"]
         );
+        let enabled: Vec<bool> = upstreams.iter().map(|u| u.enabled).collect();
+        assert_eq!(enabled, vec![true, true, false, true, false]);
+    }
+
+    #[test]
+    fn upstream_enabled_defaults_to_true_when_omitted() {
+        let dir = std::env::temp_dir().join(format!("zylara-api-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("upstreams.toml");
+        std::fs::write(
+            &path,
+            r#"
+[[upstreams]]
+id = "a"
+protocol = "openai-chat"
+base_url = "https://example.test/v1"
+models_url = "https://example.test/v1/models"
+api_key_env = "A"
+"#,
+        )
+        .expect("write");
+        let upstreams = load_upstreams(Some(&path)).expect("valid config");
+        assert!(upstreams[0].enabled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

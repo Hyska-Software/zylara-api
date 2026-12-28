@@ -216,6 +216,10 @@ fn api_routes() -> Router<AppState> {
             "/v1/account/usage/summary",
             get(usage::handlers::usage_summary),
         )
+        .route(
+            "/v1/account/usage/facets",
+            get(usage::handlers::usage_facets),
+        )
         .route("/v1/billing/packs", get(billing::checkout::packs))
         .route(
             "/v1/billing/checkout-sessions",

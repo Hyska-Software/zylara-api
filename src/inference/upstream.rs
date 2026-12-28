@@ -15,7 +15,26 @@ pub struct UpstreamTarget {
     pub api_key: String,
 }
 
+/// Rejects requests whose upstream provider is disabled (or missing) before any
+/// hold/credit work happens.
+pub fn ensure_upstream_enabled(state: &AppState, upstream_id: &str) -> ApiResult<()> {
+    match state.config.upstream(upstream_id) {
+        Some(upstream) if upstream.enabled => Ok(()),
+        Some(_) => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "model_unavailable",
+            format!("O provedor {upstream_id} está desativado no gateway."),
+        )),
+        None => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "model_unavailable",
+            "Upstream do modelo não está configurado.",
+        )),
+    }
+}
+
 pub fn target_for(state: &AppState, model: &ModelRow) -> ApiResult<UpstreamTarget> {
+    ensure_upstream_enabled(state, &model.upstream)?;
     let upstream = state.config.upstream(&model.upstream).ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,

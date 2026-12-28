@@ -291,14 +291,26 @@ async fn setup_env(google: bool) -> Option<TestEnv> {
     reset_database(&pool).await;
     let (mock_base, mock) = start_mock().await;
 
-    let upstreams = vec![UpstreamConfig {
-        id: "openai".into(),
-        protocol: "openai-responses".into(),
-        base_url: format!("{mock_base}/v1"),
-        models_url: format!("{mock_base}/v1/models"),
-        models_dev_provider: "openai".into(),
-        api_key_env: "OPENAI_API_KEY".into(),
-    }];
+    let upstreams = vec![
+        UpstreamConfig {
+            id: "openai".into(),
+            enabled: true,
+            protocol: "openai-responses".into(),
+            base_url: format!("{mock_base}/v1"),
+            models_url: format!("{mock_base}/v1/models"),
+            models_dev_provider: "openai".into(),
+            api_key_env: "OPENAI_API_KEY".into(),
+        },
+        UpstreamConfig {
+            id: "google".into(),
+            enabled: false,
+            protocol: "google".into(),
+            base_url: format!("{mock_base}/v1beta"),
+            models_url: format!("{mock_base}/v1beta/models"),
+            models_dev_provider: "google".into(),
+            api_key_env: "GOOGLE_API_KEY".into(),
+        },
+    ];
     let mut config = Config::for_tests(
         "http://localhost:8080",
         &database_url,
@@ -1317,11 +1329,21 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
     assert_eq!(overview["credits"]["balanceMicros"], 10_000_000 - 200);
     assert_eq!(overview["credits"]["heldMicros"], 0);
 
+    let (api_key_id,): (Uuid,) = sqlx::query_as(
+        "SELECT id FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(session.user_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
     // Usage filters and summary.
     let (status, _, body) = send(
         &env.app,
         get_request(
-            "/v1/account/usage?model=gpt-test&provider=openai&status=completed",
+            &format!(
+                "/v1/account/usage?model=gpt-test&provider=openai&status=completed&apiKeyId={api_key_id}"
+            ),
             &[("authorization", &bearer(&session.access_token))],
         ),
     )
@@ -1331,6 +1353,8 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
     assert_eq!(usage["items"].as_array().unwrap().len(), 1);
     assert_eq!(usage["items"][0]["costMicros"], 200);
     assert_eq!(usage["items"][0]["upstreamProvider"], "openai");
+    assert_eq!(usage["items"][0]["apiKeyId"], api_key_id.to_string());
+    assert_eq!(usage["items"][0]["apiKeyName"], "Inference");
 
     let (status, summary) = path_parameter_get(
         &env.app,
@@ -1343,6 +1367,106 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
     assert_eq!(summary["totals"]["costMicros"], 200);
     assert_eq!(summary["groups"][0]["key"], "gpt-test");
     assert_eq!(summary["groups"][0]["costMicros"], 200);
+
+    let (status, hourly) = path_parameter_get(
+        &env.app,
+        &format!("/v1/account/usage/summary?groupBy=hour&apiKeyId={api_key_id}"),
+        &session.access_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hourly["totals"]["requests"], 1);
+    let hour_key = hourly["groups"][0]["key"].as_str().unwrap();
+    assert_eq!(hour_key.len(), 20);
+    assert!(hour_key.ends_with(":00:00Z"), "hour key: {hour_key}");
+
+    let (status, by_key) = path_parameter_get(
+        &env.app,
+        "/v1/account/usage/summary?groupBy=apiKey",
+        &session.access_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(by_key["groups"][0]["key"], api_key_id.to_string());
+
+    let (status, facets) =
+        path_parameter_get(&env.app, "/v1/account/usage/facets", &session.access_token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(facets["models"][0]["id"], "gpt-test");
+    assert_eq!(facets["providers"][0]["id"], "openai");
+    assert_eq!(facets["providers"][0]["enabled"], true);
+    assert_eq!(
+        facets["providers"][1],
+        json!({ "id": "google", "requests": 0, "enabled": false })
+    );
+    assert_eq!(facets["apiKeys"][0]["id"], api_key_id.to_string());
+    assert_eq!(facets["apiKeys"][0]["name"], "Inference");
+    assert_eq!(facets["apiKeys"][0]["revoked"], false);
+
+    // Disabled upstream: its synced models are listed as disabled on
+    // /v1/models and inference through it fails before any hold is created.
+    sqlx::query(
+        "INSERT INTO upstream_models
+            (public_id, upstream, upstream_model, display_name, family, protocols,
+             status, enabled)
+         VALUES ('gemini-disabled', 'google', 'gemini-disabled', 'Gemini Disabled',
+                 'gemini', ARRAY['google'], 'stable', TRUE)",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO model_prices (public_id, cost)
+         VALUES ('gemini-disabled', '{\"input\":1.0,\"output\":2.0}'::jsonb)",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/models", &[("authorization", &auth)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let models: Value = serde_json::from_slice(&body).unwrap();
+    let disabled_model = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["id"] == "gemini-disabled")
+        .expect("disabled model listed");
+    assert_eq!(disabled_model["status"], "disabled");
+    assert_eq!(disabled_model["upstreamProvider"], "google");
+
+    let (status, response_headers, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/responses",
+            &json!({ "model": "gemini-disabled", "input": "hello" }),
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error"]["code"], "model_unavailable");
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("desativado"));
+    let disabled_request_id = response_headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .expect("request id");
+    let (hold_count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*)::BIGINT FROM credit_holds WHERE user_id = $1 AND request_id = $2",
+    )
+    .bind(session.user_id)
+    .bind(disabled_request_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(hold_count, 0);
 
     // Monthly quota blocks with a distinct 402 code.
     let (status, _, _) = send(

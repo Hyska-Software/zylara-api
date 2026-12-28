@@ -57,7 +57,7 @@ async fn models_inner(
     }
     let mut response = Json(json!({
         "object": "list",
-        "data": registry.public_models_json(),
+        "data": registry.public_models_json(&state.config),
     }))
     .into_response();
     response
