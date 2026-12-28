@@ -442,6 +442,19 @@ fn delete_request(uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
     builder.body(Body::empty()).unwrap()
 }
 
+fn delete_json_request(uri: &str, body: &Value, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(Method::DELETE)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap()
+}
+
 fn cookie_pair(headers: &HeaderMap, name: &str) -> String {
     for value in headers.get_all(header::SET_COOKIE) {
         let raw = value.to_str().unwrap_or("");
@@ -525,6 +538,39 @@ async fn wait_for_mail_token(env: &TestEnv, to: &str, count: usize) -> String {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     panic!("e-mail de reset #{count} para {to} não foi enviado a tempo");
+}
+
+async fn login_browser_session(env: &TestEnv, email: &str, password: &str) -> String {
+    let (login_cookie, login_csrf) = fetch_csrf(env, "/login").await;
+    let (status, headers, body) = send(
+        &env.app,
+        post_form_request(
+            "/login",
+            &[
+                ("email", email),
+                ("password", password),
+                ("return_to", ""),
+                ("csrf", &login_csrf),
+            ],
+            &[("cookie", &login_cookie)],
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SEE_OTHER,
+        "login redirects: {}",
+        String::from_utf8_lossy(&body)
+    );
+    cookie_pair(&headers, "zyl_session")
+}
+
+fn code_from_mail(body: &str) -> String {
+    body.split("código ")
+        .nth(1)
+        .and_then(|rest| rest.get(..6))
+        .expect("six-digit code in e-mail")
+        .to_string()
 }
 
 async fn bootstrap_user(env: &TestEnv, email: &str) -> UserSession {
@@ -3002,6 +3048,239 @@ async fn browser_session_account_access_cors_and_csrf_flow() {
         status,
         StatusCode::UNAUTHORIZED,
         "session revoked by logout"
+    );
+}
+
+/// Profile management: name, e-mail change with password + code, sessions,
+/// password change and account deletion with additional verification.
+#[tokio::test]
+async fn profile_management_and_verified_delete_flow() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let session = bootstrap_user(&env, "profile@example.com").await;
+    let origin = "http://localhost:3000";
+    let write_headers = [
+        ("cookie", session.cookie.as_str()),
+        ("origin", origin),
+        ("x-zylara-csrf", "1"),
+    ];
+
+    // Name edit is persisted and reflected in the profile.
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            "/v1/account/profile",
+            &json!({ "name": "  Ana Nova  " }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let profile: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(profile["name"], "Ana Nova");
+    assert_eq!(profile["hasPassword"], true);
+    assert!(profile["authMethods"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("password")));
+
+    // Password accounts cannot request an e-mail action code; they must use
+    // their current password.
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/account/verification-codes",
+            &json!({ "purpose": "delete_account" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error"]["code"], "verification_not_required");
+
+    // E-mail change requires the current password and a code sent to the new
+    // address.
+    let (status, _, _) = send(
+        &env.app,
+        post_json_request(
+            "/v1/account/email-change",
+            &json!({
+                "newEmail": "profile-new@example.com",
+                "currentPassword": "wrong-password",
+            }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "wrong password rejected");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/account/email-change",
+            &json!({
+                "newEmail": "profile-new@example.com",
+                "currentPassword": "password123",
+            }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let mail = env
+        .mailer
+        .last_to("profile-new@example.com")
+        .expect("e-mail change code sent to the new address");
+    let code = code_from_mail(&mail.body);
+    let wrong_code = if code == "000000" { "000001" } else { "000000" };
+    let (status, _, _) = send(
+        &env.app,
+        post_json_request(
+            "/v1/account/email-change/confirm",
+            &json!({ "code": wrong_code }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "wrong code rejected");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/account/email-change/confirm",
+            &json!({ "code": code }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let profile: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(profile["email"], "profile-new@example.com");
+    assert_eq!(profile["pendingEmail"], Value::Null);
+
+    // Two browser sessions are listed; the other one can be revoked while the
+    // current session stays valid.
+    let second_cookie = login_browser_session(&env, "profile-new@example.com", "password123").await;
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/account/sessions", &[("cookie", &session.cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sessions: Value = serde_json::from_slice(&body).unwrap();
+    let items = sessions["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        items.iter().filter(|item| item["current"] == true).count(),
+        1
+    );
+    let other_id = items
+        .iter()
+        .find(|item| item["current"] == false)
+        .and_then(|item| item["id"].as_str())
+        .expect("other session id")
+        .to_string();
+    let (status, _, body) = send(
+        &env.app,
+        delete_request(&format!("/v1/account/sessions/{other_id}"), &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let revoked: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(revoked["revoked"], true);
+    assert_eq!(revoked["current"], false);
+    let (status, _, _) = send(
+        &env.app,
+        get_request("/v1/account/overview", &[("cookie", &second_cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "other session revoked");
+
+    // Password change needs the current password and keeps the current session.
+    let (status, _, _) = send(
+        &env.app,
+        post_json_request(
+            "/v1/account/password",
+            &json!({ "currentPassword": "wrong-password", "newPassword": "newpassword123" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "wrong password rejected");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/account/password",
+            &json!({ "currentPassword": "password123", "newPassword": "newpassword123" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (status, _, _) = send(
+        &env.app,
+        get_request("/v1/account/overview", &[("cookie", &session.cookie)]),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "current session survives password change"
+    );
+
+    // Account deletion requires a fresh password and clears the session.
+    let (status, _, _) = send(
+        &env.app,
+        delete_json_request(
+            "/v1/account",
+            &json!({ "password": "wrong-password" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "wrong password rejected");
+    let (status, headers, body) = send(
+        &env.app,
+        delete_json_request(
+            "/v1/account",
+            &json!({ "password": "newpassword123" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let deleted: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(deleted["deleted"], true);
+    assert!(cookie_pair(&headers, "zyl_session").ends_with("zyl_session="));
+    let (status, _, _) = send(
+        &env.app,
+        get_request("/v1/account/overview", &[("cookie", &session.cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "deleted session invalid");
+
+    // The deleted account can no longer sign in with its old credentials.
+    let (login_cookie, login_csrf) = fetch_csrf(&env, "/login").await;
+    let (status, _, _) = send(
+        &env.app,
+        post_form_request(
+            "/login",
+            &[
+                ("email", "profile-new@example.com"),
+                ("password", "newpassword123"),
+                ("return_to", ""),
+                ("csrf", &login_csrf),
+            ],
+            &[("cookie", &login_cookie)],
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "deleted account cannot log in"
     );
 }
 

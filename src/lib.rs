@@ -201,6 +201,36 @@ fn api_routes() -> Router<AppState> {
         .route("/v1/auth/logout", post(account::handlers::logout))
         .route("/v1/account/me", get(account::handlers::me))
         .route("/v1/account/overview", get(account::handlers::overview))
+        .route(
+            "/v1/account/profile",
+            patch(account::profile::update_profile),
+        )
+        .route(
+            "/v1/account/password",
+            post(account::profile::change_password),
+        )
+        .route(
+            "/v1/account/email-change",
+            post(account::profile::request_email_change),
+        )
+        .route(
+            "/v1/account/email-change/confirm",
+            post(account::profile::confirm_email_change),
+        )
+        .route(
+            "/v1/account/verification-codes",
+            post(account::profile::send_verification_code),
+        )
+        .route("/v1/account/sessions", get(account::profile::list_sessions))
+        .route(
+            "/v1/account/sessions/revoke-others",
+            post(account::profile::revoke_other_sessions),
+        )
+        .route(
+            "/v1/account/sessions/{id}",
+            delete(account::profile::revoke_session),
+        )
+        .route("/v1/account", delete(account::profile::delete_account))
         .route("/v1/account/quota", patch(account::handlers::patch_quota))
         .route("/v1/account/credits/ledger", get(account::handlers::ledger))
         .route(

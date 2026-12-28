@@ -31,11 +31,14 @@ pub struct AccountProfile {
     pub name: String,
     pub email_verified: bool,
     pub created_at: DateTime<Utc>,
+    pub has_password: bool,
+    pub auth_methods: Vec<String>,
+    pub pending_email: Option<String>,
 }
 
 pub async fn load_profile(state: &AppState, user_id: Uuid) -> ApiResult<AccountProfile> {
     let row = sqlx::query(
-        "SELECT id, email_enc, name_enc, email_verified_at, created_at
+        "SELECT id, email_enc, name_enc, email_verified_at, created_at, password_hash, pending_email_enc
            FROM users WHERE id = $1",
     )
     .bind(user_id)
@@ -66,6 +69,29 @@ pub async fn load_profile(state: &AppState, user_id: Uuid) -> ApiResult<AccountP
             .map_err(|error| ApiError::internal(format!("decrypt name: {error}")))?,
         None => String::new(),
     };
+    let pending_email = match row.get::<Option<String>, _>("pending_email_enc") {
+        Some(value) => Some(
+            state
+                .config
+                .crypto
+                .decrypt_user_pending_email(id, &value)
+                .map_err(|error| ApiError::internal(format!("decrypt pending email: {error}")))?,
+        ),
+        None => None,
+    };
+    let has_password = row.get::<Option<String>, _>("password_hash").is_some();
+    let identity_providers: Vec<String> = sqlx::query_scalar(
+        "SELECT provider FROM user_identities WHERE user_id = $1 ORDER BY provider",
+    )
+    .bind(user_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    let mut auth_methods = Vec::new();
+    if has_password {
+        auth_methods.push("password".to_string());
+    }
+    auth_methods.extend(identity_providers);
     Ok(AccountProfile {
         id,
         email,
@@ -74,6 +100,9 @@ pub async fn load_profile(state: &AppState, user_id: Uuid) -> ApiResult<AccountP
             .get::<Option<DateTime<Utc>>, _>("email_verified_at")
             .is_some(),
         created_at: row.get("created_at"),
+        has_password,
+        auth_methods,
+        pending_email,
     })
 }
 
@@ -150,7 +179,11 @@ fn validate_limit(name: &str, value: Option<i64>) -> ApiResult<Option<i64>> {
     }
 }
 
-async fn mutation_allowed(state: &AppState, user_id: Uuid, action: &str) -> ApiResult<()> {
+pub(crate) async fn mutation_allowed(
+    state: &AppState,
+    user_id: Uuid,
+    action: &str,
+) -> ApiResult<()> {
     let allowed = crate::rate_limit::check_shared(
         &state.pool,
         &state.config.crypto,

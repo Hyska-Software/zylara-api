@@ -42,7 +42,16 @@ Os endpoints abaixo aceitam **Bearer OAuth** (desktop) ou, no console do site, o
 
 | Método | Rota | Escopo | Descrição |
 | --- | --- | --- | --- |
-| GET | `/v1/account/me` | account:read | Perfil: `{id,email,name,emailVerified,createdAt}` |
+| GET | `/v1/account/me` | account:read | Perfil: `{id,email,name,emailVerified,createdAt,hasPassword,authMethods,pendingEmail}` |
+| PATCH | `/v1/account/profile` | account:write | `{name}` (até 120 caracteres) → perfil atualizado |
+| POST | `/v1/account/password` | sessão web | `{currentPassword,newPassword}` (conta com senha) ou `{code,newPassword}` (conta só Google) → perfil; troca invalida outras sessões web e tokens OAuth, mantendo a sessão atual |
+| POST | `/v1/account/email-change` | sessão web | `{newEmail,currentPassword}` → envia código de 6 dígitos ao novo e-mail (15 min); contas só Google não alteram e-mail (`email_managed_by_provider`) |
+| POST | `/v1/account/email-change/confirm` | sessão web | `{code}` → confirma o novo e-mail e limpa `pendingEmail` |
+| POST | `/v1/account/verification-codes` | sessão web | `{purpose:"delete_account"\|"set_password"}` → envia código de 6 dígitos ao e-mail atual (10 min); só para contas sem senha (`verification_not_required` quando há senha) |
+| DELETE | `/v1/account` | sessão web | `{password}` ou `{code}` (verificação adicional) → `{deleted:true}`, limpa cookies e aplica `Clear-Site-Data`; PII é apagada, identidades/sessões/tokens removidos, API keys revogadas e a linha anonimizada mantém apenas histórico financeiro/auditoria |
+| GET | `/v1/account/sessions` | sessão web | Sessões web ativas: `{items:[{id,current,userAgent,createdAt,lastSeenAt,expiresAt}]}` |
+| DELETE | `/v1/account/sessions/{id}` | sessão web | Revoga uma sessão da conta; se for a atual, limpa cookies → `{revoked:true,current}` |
+| POST | `/v1/account/sessions/revoke-others` | sessão web | Revoga as outras sessões web → `{revoked:n}` |
 | GET | `/v1/account/overview` | account:read | Conta + créditos + cota + `apiKeyConfigured` + `billingConfigured` |
 | PATCH | `/v1/account/quota` | account:write | `{monthlyLimitMicros: int\|null, lowBalanceThresholdMicros: int\|null}` → overview |
 | GET | `/v1/account/credits/ledger?beforeId=&limit=` | account:read | Movimentos: `{items:[{id,kind,amountMicros,balanceAfterMicros,referenceType,referenceId,metadata,createdAt}], nextCursor}` |
@@ -57,13 +66,14 @@ Os endpoints abaixo aceitam **Bearer OAuth** (desktop) ou, no console do site, o
 `overview`:
 ```json
 {
-  "account": {"id":"…","email":"…","name":"…","emailVerified":true,"createdAt":"…"},
+  "account": {"id":"…","email":"…","name":"…","emailVerified":true,"createdAt":"…","hasPassword":true,"authMethods":["password"],"pendingEmail":null},
   "credits": {"balanceMicros":10000000,"heldMicros":0,"availableMicros":10000000,"currency":"usd","lowBalance":false,"lowBalanceThresholdMicros":2000000},
   "quota": {"monthlyLimitMicros":null,"monthlySpentMicros":200,"monthlyHeldMicros":0,"monthlyRemainingMicros":null,"periodStart":"…","periodEnd":"…"},
   "apiKeyConfigured": true,
   "billingConfigured": true
 }
 ```
+**Perfil e ações sensíveis:** `PATCH /v1/account/profile` aceita Bearer OAuth ou cookie web. As rotas de senha, e-mail, códigos de verificação, sessões e exclusão são exclusivas da sessão web e exigem `Origin` permitido + `x-zylara-csrf: 1` (tokens Bearer do desktop não alteram senha, e-mail nem excluem a conta). A verificação adicional usa a senha atual quando a conta tem senha; contas criadas só com Google recebem um código numérico de 6 dígitos por e-mail, armazenado apenas como hash em `email_tokens` (prefixos `action-delete-account`, `action-set-password` e `email-change`), com validade de 10 min para ações e 15 min para troca de e-mail, uso único, invalidação do código anterior e rate limit por usuário. A exclusão é lógica: `users.status` vira `deleted`, PII cifrada/plaintext é limpa, `user_identities`, `email_tokens`, `browser_sessions`, códigos e tokens OAuth são removidos, API keys são revogadas e compras/ledger/auditoria permanecem ligados ao UUID anonimizado. A troca de e-mail de conta com senha envia o código ao novo endereço e atualiza `email_hash`/`email_enc`/`email_verified_at` somente após a confirmação; contas só Google mantêm o e-mail gerenciado pelo provedor. O avatar é sempre derivado de nome/e-mail no cliente; ainda não existe upload de imagem.
 Dinheiro é sempre inteiro em `micro-USD` (1 USD = 1.000.000). Datas de filtro aceitam RFC3339, `YYYY-MM-DD` ou epoch em ms; `to` é exclusivo quando é data pura. `apiKeyId` é um UUID de API key da própria conta (inválido → `400 invalid_filter`). `groupBy=day` agrupa por dia UTC e `groupBy=hour` por hora UTC (`YYYY-MM-DDTHH:00:00Z`); `groupBy=apiKey` devolve o UUID da chave como `key` (string vazia quando o registro não tem chave). `facets` lista apenas opções presentes no uso da conta, incluindo API keys revogadas que tiveram uso. Cursor de uso é opaco (base64url).
 
 ## 3. Billing (Bearer OAuth, `account:write`)

@@ -281,6 +281,18 @@ impl Crypto {
         self.decrypt(encoded, &Self::user_name_aad(user_id))
     }
 
+    fn user_pending_email_aad(user_id: Uuid) -> String {
+        format!("users:{user_id}:pending_email")
+    }
+
+    pub fn encrypt_user_pending_email(&self, user_id: Uuid, email: &str) -> Result<String> {
+        self.encrypt(email, &Self::user_pending_email_aad(user_id))
+    }
+
+    pub fn decrypt_user_pending_email(&self, user_id: Uuid, encoded: &str) -> Result<String> {
+        self.decrypt(encoded, &Self::user_pending_email_aad(user_id))
+    }
+
     fn stripe_customer_aad(user_id: Uuid) -> String {
         format!("users:{user_id}:stripe_customer_id")
     }
