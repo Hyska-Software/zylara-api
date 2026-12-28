@@ -74,13 +74,44 @@ Edite `/opt/zylara-api/.env` (`chmod 600`) e recrie a API com
 - **Upstreams**: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`,
   `DEEPSEEK_API_KEY`, `MOONSHOT_API_KEY` (upstreams sem chave são ignorados).
 
-## Atualizações
+## Deploy automático (GitHub Actions)
 
-Sincronizar o código em `/opt/zylara-api` (sem `.env`, sem `deploy/production/certs`)
-e rodar:
+O workflow `.github/workflows/deploy.yml` publica toda mudança na `main` em
+`api.zylara.dev` (também pode ser disparado à mão com `workflow_dispatch`):
+
+1. O runner (`ubuntu-latest`) conecta por SSH na VPS com a chave do secret
+   `VPS_SSH_KEY` (host pinado por `VPS_KNOWN_HOSTS`; host e usuário em
+   `VPS_HOST` e `VPS_USER`).
+2. No `/root/.ssh/authorized_keys` a chave está como
+   `restrict,command="/usr/local/bin/zylara-deploy"`: ela só dispara o deploy,
+   nunca abre shell.
+3. O script no VPS faz `git fetch origin main` + `git reset --hard origin/main`
+   em `/opt/zylara-api` (checkout git; `.env`, `deploy/production/certs/` e
+   logs ficam de fora pelo `.gitignore`), roda
+   `docker compose -f docker-compose.prod.yml up -d --build --remove-orphans` e
+   aguarda `https://api.zylara.dev/healthz` responder `"status":"ok"`
+   (30 × 5 s; senão o job falha e a API antiga continua no ar).
+
+Pré-requisitos (não são criados pelo workflow):
+
+- Firewall da Nuvit com a regra **SSH (TCP 22) liberada para qualquer origem**
+  (runners do GitHub Actions têm IP dinâmico) e 80/443 abertos. Como a 22 fica
+  exposta, o `sshd` roda como só-chave:
+  `/etc/ssh/sshd_config.d/00-zylara-hardening.conf` com
+  `PasswordAuthentication no`, `KbdInteractiveAuthentication no` e
+  `PermitRootLogin prohibit-password`.
+- Secrets em `Hyska-Software/zylara-api`: `VPS_HOST`, `VPS_USER`,
+  `VPS_SSH_KEY`, `VPS_KNOWN_HOSTS`.
+- `/opt/zylara-api` é um checkout git da `main` com origin
+  `https://github.com/Hyska-Software/zylara-api.git`.
+
+Disparo manual: `gh workflow run deploy.yml --repo Hyska-Software/zylara-api`
+ou o botão **Run workflow** na aba Actions.
+
+## Deploy manual (sem o workflow)
 
 ```bash
-sudo docker compose -f docker-compose.prod.yml up -d --build
+ssh root@77.216.138.45 '/usr/local/bin/zylara-deploy'
 ```
 
 As migrations em `migrations/` rodam automaticamente no boot da API.
