@@ -350,6 +350,53 @@ fn modalities_for(family: &str) -> (bool, Value) {
     }
 }
 
+/// Versão mínima do GPT exposta pelo gateway (inclusive): somente modelos
+/// OpenAI a partir do GPT 5.5 entram no catálogo do ZylaraAI.
+const OPENAI_MIN_GPT_VERSION: (u32, u32) = (5, 5);
+
+/// Extrai `major[.minor]` logo após `gpt-` (`gpt-5.5-pro` → 5.5,
+/// `gpt-6-astra` → 6.0). Retorna `None` para ids sem versão numérica
+/// (`gpt-4o`, `gpt-live-1`, `o3-mini`, `chatgpt-*`).
+fn openai_gpt_version(lower_id: &str) -> Option<(u32, u32)> {
+    let rest = lower_id.strip_prefix("gpt-")?;
+    let major_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if major_len == 0 {
+        return None;
+    }
+    let major: u32 = rest[..major_len].parse().ok()?;
+    let mut tail = &rest[major_len..];
+    let mut minor = 0u32;
+    if let Some(after_dot) = tail.strip_prefix('.') {
+        let minor_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if minor_len == 0 {
+            return None;
+        }
+        minor = after_dot[..minor_len].parse().ok()?;
+        tail = &after_dot[minor_len..];
+    }
+    // A versão precisa terminar o token ou ser seguida por um separador:
+    // `gpt-4o` (letra colada ao número) não é uma versão válida.
+    if !(tail.is_empty() || tail.starts_with('-') || tail.starts_with('.')) {
+        return None;
+    }
+    Some((major, minor))
+}
+
+/// `true` para snapshots datados no formato `...-YYYY-MM-DD`
+/// (ex.: `gpt-5.5-2026-04-23`). O catálogo expõe só o alias mais recente.
+fn has_dated_suffix(id: &str) -> bool {
+    let mut parts = id.rsplit('-').take(3);
+    let (Some(day), Some(month), Some(year)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    year.len() == 4
+        && month.len() == 2
+        && day.len() == 2
+        && year.bytes().all(|b| b.is_ascii_digit())
+        && month.bytes().all(|b| b.is_ascii_digit())
+        && day.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_chat_model(upstream: &str, id: &str) -> bool {
     let lower = id.to_ascii_lowercase();
     let excluded = [
@@ -375,11 +422,9 @@ fn is_chat_model(upstream: &str, id: &str) -> bool {
     }
     match upstream {
         "openai" => {
-            lower.starts_with("gpt-")
-                || lower.starts_with("o1")
-                || lower.starts_with("o3")
-                || lower.starts_with("o4")
-                || lower.starts_with("chatgpt-")
+            !has_dated_suffix(&lower)
+                && openai_gpt_version(&lower)
+                    .is_some_and(|version| version >= OPENAI_MIN_GPT_VERSION)
         }
         "deepseek" => lower.contains("deepseek"),
         "moonshot" => {
@@ -849,6 +894,59 @@ mod tests {
         assert_eq!(ids, vec!["gpt-6.1-sol", "gpt-6-luna"]);
         // The raw entry is kept so the price job can read inline cost as fallback.
         assert_eq!(candidates[0].raw["cost"]["input"], 2.0);
+    }
+
+    #[test]
+    fn openai_gpt_version_parses_major_and_optional_minor() {
+        assert_eq!(openai_gpt_version("gpt-5.5"), Some((5, 5)));
+        assert_eq!(openai_gpt_version("gpt-5.5-pro"), Some((5, 5)));
+        assert_eq!(openai_gpt_version("gpt-5.6-luna"), Some((5, 6)));
+        assert_eq!(openai_gpt_version("gpt-6-astra"), Some((6, 0)));
+        assert_eq!(openai_gpt_version("gpt-6.3-astra-healthcare"), Some((6, 3)));
+        assert_eq!(openai_gpt_version("gpt-5.10"), Some((5, 10)));
+        assert_eq!(openai_gpt_version("gpt-5"), Some((5, 0)));
+        assert_eq!(openai_gpt_version("gpt-4o"), None);
+        assert_eq!(openai_gpt_version("gpt-live-1"), None);
+        assert_eq!(openai_gpt_version("o3-mini"), None);
+        assert_eq!(openai_gpt_version("chatgpt-4o-latest"), None);
+    }
+
+    #[test]
+    fn openai_only_keeps_gpt_5_5_and_newer_aliases() {
+        let document = json!({
+            "data": [
+                { "id": "gpt-4o" },
+                { "id": "gpt-4.1-mini" },
+                { "id": "gpt-5" },
+                { "id": "gpt-5.1" },
+                { "id": "gpt-5.4" },
+                { "id": "gpt-5.4-pro" },
+                { "id": "gpt-5.3-codex" },
+                { "id": "o3-mini" },
+                { "id": "chatgpt-4o-latest" },
+                { "id": "gpt-live-1" },
+                { "id": "gpt-5.5" },
+                { "id": "gpt-5.5-pro" },
+                { "id": "gpt-5.5-2026-04-23" },
+                { "id": "gpt-5.6-luna" },
+                { "id": "gpt-6-astra" },
+                { "id": "gpt-6.1-sol" },
+                { "id": "gpt-6.3-astra-healthcare" }
+            ]
+        });
+        let candidates = parse_openai_like("openai", &document);
+        let ids: Vec<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "gpt-5.5",
+                "gpt-5.5-pro",
+                "gpt-5.6-luna",
+                "gpt-6-astra",
+                "gpt-6.1-sol",
+                "gpt-6.3-astra-healthcare"
+            ]
+        );
     }
 
     #[test]
