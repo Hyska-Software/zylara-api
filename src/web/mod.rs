@@ -5,8 +5,8 @@
 pub mod templates;
 
 pub use templates::{
-    BillingResultTemplate, ConfirmEmailTemplate, ConsentTemplate, ForgotTemplate, LoginTemplate,
-    MessageTemplate, ResetTemplate, SignupTemplate,
+    consent_scope_view, BillingResultTemplate, ConfirmEmailTemplate, ConsentTemplate,
+    ForgotTemplate, LoginTemplate, MessageTemplate, ResetTemplate, SignupTemplate,
 };
 
 use std::net::SocketAddr;

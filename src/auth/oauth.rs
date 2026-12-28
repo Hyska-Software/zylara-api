@@ -26,7 +26,7 @@ use crate::auth::{
 use crate::client_ip::resolve_client_ip;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::web::{ConsentTemplate, MessageTemplate};
+use crate::web::{consent_scope_view, ConsentTemplate, MessageTemplate};
 
 const DESKTOP_CLIENT_ID: &str = "zylara-desktop";
 
@@ -241,7 +241,7 @@ pub async fn authorize(
         code_challenge_method: "S256".to_string(),
         csrf: csrf_token_for_session(&cookie_token),
         account: email.unwrap_or_default(),
-        scopes,
+        scopes: scopes.iter().map(|scope| consent_scope_view(scope)).collect(),
     };
     match page.render() {
         Ok(html) => Html(html).into_response(),

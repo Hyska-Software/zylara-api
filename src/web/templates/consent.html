@@ -8,10 +8,13 @@
 <h1 id="auth-title">Autorizar Zylara Desktop</h1>
 <p class="lede">Conectado como <strong class="account-email">{{ account }}</strong>. O aplicativo Zylara solicita acesso à sua conta ZylaraAI:</p>
 <ul class="scope-list" aria-label="Permissões solicitadas">
-  {% for scope in scopes %}
-  <li class="scope-item">
+  {% for permission in scopes %}
+  <li class="scope-item" title="{{ permission.code }}">
     <svg class="scope-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.5 4.2 4.2L19 7"/></svg>
-    <code class="scope-code">{{ scope }}</code>
+    <span class="scope-text">
+      <span class="scope-name">{{ permission.label }}</span>
+      <span class="scope-detail">{{ permission.description }}</span>
+    </span>
   </li>
   {% endfor %}
 </ul>

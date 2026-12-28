@@ -30,6 +30,55 @@ pub struct SignupTemplate {
     pub login_url: String,
 }
 
+/// One permission row on the OAuth consent page: a formatted name for the
+/// permission, a short explanation and the raw OAuth scope code (tooltip).
+pub struct ConsentScopeView {
+    pub code: String,
+    pub label: String,
+    pub description: String,
+}
+
+/// Human-readable name and description for a desktop OAuth scope. Unknown
+/// scopes fall back to the raw code so a newly added scope stays visible.
+pub fn consent_scope_view(scope: &str) -> ConsentScopeView {
+    let (label, description) = match scope {
+        "account:read" => (
+            "Ver sua conta",
+            "Perfil, saldo de créditos e extrato da conta ZylaraAI.",
+        ),
+        "account:write" => (
+            "Gerenciar sua conta",
+            "Limite mensal de gastos, compra de créditos e portal de cobrança.",
+        ),
+        "usage:read" => (
+            "Ver seu uso",
+            "Histórico de requisições, tokens e custos por modelo e período.",
+        ),
+        "billing:read" => (
+            "Ver pacotes e cobrança",
+            "Pacotes de crédito disponíveis e seus preços.",
+        ),
+        "keys:read" => (
+            "Ver chaves de API",
+            "Lista das chaves de API da conta e a última vez que foram usadas.",
+        ),
+        "keys:write" => (
+            "Gerenciar chaves de API",
+            "Criar e revogar chaves de API da sua conta.",
+        ),
+        "offline_access" => (
+            "Manter você conectado",
+            "Renovar o acesso do aplicativo sem pedir login novamente.",
+        ),
+        _ => (scope, "Permissão adicional solicitada pelo aplicativo."),
+    };
+    ConsentScopeView {
+        code: scope.to_string(),
+        label: label.to_string(),
+        description: description.to_string(),
+    }
+}
+
 #[derive(Template)]
 #[template(path = "web/templates/consent.html")]
 pub struct ConsentTemplate {
@@ -42,7 +91,7 @@ pub struct ConsentTemplate {
     pub code_challenge_method: String,
     pub csrf: String,
     pub account: String,
-    pub scopes: Vec<String>,
+    pub scopes: Vec<ConsentScopeView>,
 }
 
 #[derive(Template)]
@@ -122,7 +171,7 @@ mod tests {
             "título sem âncora de acessibilidade"
         );
         assert!(
-            html.contains("href=\"/assets/web.css?v=3\""),
+            html.contains("href=\"/assets/web.css?v=4\""),
             "stylesheet sem versão"
         );
         assert!(
@@ -244,12 +293,26 @@ mod tests {
             code_challenge_method: "S256".into(),
             csrf: "csrf-consent".into(),
             account: "guser@example.com".into(),
-            scopes: vec!["account:read".into(), "keys:read".into()],
+            scopes: ["account:read", "keys:read"]
+                .iter()
+                .map(|scope| consent_scope_view(scope))
+                .collect(),
         };
         let html = consent.render().expect("consent render");
         assert_design_page(&html, "<title>Autorizar Zylara Desktop — ZylaraAI</title>");
         assert!(html.contains("guser@example.com"));
-        assert!(html.contains("scope-code\">account:read</code>"));
+        assert!(html.contains("scope-name\">Ver sua conta</span>"));
+        assert!(html.contains("scope-name\">Ver chaves de API</span>"));
+        assert!(html.contains("scope-detail\">Perfil, saldo de créditos"));
+        assert!(
+            html.contains("name=\"scope\" value=\"account:read keys:read\""),
+            "form ainda envia os escopos técnicos"
+        );
+        assert!(html.contains("title=\"account:read\""));
+        assert!(
+            !html.contains("scope-code"),
+            "o código cru do escopo não deve aparecer como nome da permissão"
+        );
         assert!(html.contains("name=\"csrf\" value=\"csrf-consent\""));
 
         let message = MessageTemplate::new("Link inválido", "Solicite um novo link.")
@@ -276,5 +339,25 @@ mod tests {
         let html = cancel.render().expect("billing cancel render");
         assert_design_page(&html, "<title>Compra cancelada — ZylaraAI</title>");
         assert!(html.contains("alert alert-neutral"));
+    }
+
+    #[test]
+    fn every_desktop_scope_has_a_formatted_permission_name() {
+        for scope in crate::auth::DESKTOP_SCOPES {
+            let view = consent_scope_view(scope);
+            assert_eq!(view.code, *scope);
+            assert_ne!(
+                view.label, *scope,
+                "escopo {scope} sem nome formatado no consentimento"
+            );
+            assert!(
+                !view.description.trim().is_empty(),
+                "escopo {scope} sem descrição no consentimento"
+            );
+        }
+        // A scope added in the future must stay visible even without a mapping.
+        let unknown = consent_scope_view("future:scope");
+        assert_eq!(unknown.label, "future:scope");
+        assert!(!unknown.description.trim().is_empty());
     }
 }
