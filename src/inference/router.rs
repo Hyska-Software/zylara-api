@@ -31,6 +31,7 @@ async fn models_inner(
     let auth = require_api_key(state, headers).await?;
     let allowed = crate::rate_limit::check_shared(
         &state.pool,
+        &state.config.crypto,
         &format!("models:{}", auth.api_key_id),
         state.config.inference_rpm.saturating_mul(4).max(60),
         std::time::Duration::from_secs(60),
@@ -180,5 +181,4 @@ mod tests {
             ("gemini-4-argon".to_string(), None)
         );
     }
-
 }

@@ -2,7 +2,8 @@
 //! console later: profile, credits overview, quota, credit ledger and API keys.
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -10,8 +11,12 @@ use serde_json::{json, Value};
 use sqlx::Row;
 use uuid::Uuid;
 
+use crate::auth::session::{
+    clear_csrf_cookie, clear_session_cookie, legacy_csrf_cookie_expired,
+    legacy_session_cookie_expired, resolve_browser_session,
+};
 use crate::auth::tokens::generate_api_key;
-use crate::auth::require_account;
+use crate::auth::{require_account_read, require_account_write};
 use crate::credits::ledger::list_ledger;
 use crate::credits::quota::{load_wallet_snapshot, update_limits};
 use crate::error::{ApiError, ApiResult};
@@ -111,14 +116,17 @@ pub async fn build_overview(state: &AppState, user_id: Uuid) -> ApiResult<Value>
 }
 
 /// `GET /v1/account/me`.
-pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<AccountProfile>> {
-    let auth = require_account(&state, &headers, "account:read").await?;
+pub async fn me(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<AccountProfile>> {
+    let auth = require_account_read(&state, &headers, "account:read").await?;
     Ok(Json(load_profile(&state, auth.user_id).await?))
 }
 
 /// `GET /v1/account/overview`.
 pub async fn overview(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
-    let auth = require_account(&state, &headers, "account:read").await?;
+    let auth = require_account_read(&state, &headers, "account:read").await?;
     Ok(Json(build_overview(&state, auth.user_id).await?))
 }
 
@@ -142,18 +150,55 @@ fn validate_limit(name: &str, value: Option<i64>) -> ApiResult<Option<i64>> {
     }
 }
 
+async fn mutation_allowed(state: &AppState, user_id: Uuid, action: &str) -> ApiResult<()> {
+    let allowed = crate::rate_limit::check_shared(
+        &state.pool,
+        &state.config.crypto,
+        &format!("mutation:{action}:{user_id}"),
+        state.config.mutation_rpm,
+        std::time::Duration::from_secs(300),
+    )
+    .await
+    .map_err(|error| ApiError::internal(format!("rate limit: {error}")))?;
+    if allowed {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Muitas alterações em pouco tempo. Aguarde alguns minutos.",
+        ))
+    }
+}
+
 /// `PATCH /v1/account/quota`.
 pub async fn patch_quota(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(patch): Json<QuotaPatch>,
 ) -> ApiResult<Json<Value>> {
-    let auth = require_account(&state, &headers, "account:write").await?;
+    let auth = require_account_write(&state, &headers, "account:write").await?;
+    mutation_allowed(&state, auth.user_id, "quota").await?;
     let monthly_limit = validate_limit("monthlyLimitMicros", patch.monthly_limit_micros)?;
-    let low_balance = validate_limit("lowBalanceThresholdMicros", patch.low_balance_threshold_micros)?;
+    let low_balance = validate_limit(
+        "lowBalanceThresholdMicros",
+        patch.low_balance_threshold_micros,
+    )?;
     update_limits(&state.pool, auth.user_id, monthly_limit, low_balance)
         .await
         .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    crate::audit::record(
+        &state,
+        Some(auth.user_id),
+        "account.quota_updated",
+        None,
+        None,
+        json!({
+            "monthlyLimitMicros": monthly_limit,
+            "lowBalanceThresholdMicros": low_balance,
+        }),
+    )
+    .await;
     Ok(Json(build_overview(&state, auth.user_id).await?))
 }
 
@@ -172,7 +217,7 @@ pub async fn ledger(
     headers: HeaderMap,
     Query(query): Query<LedgerQuery>,
 ) -> ApiResult<Json<Value>> {
-    let auth = require_account(&state, &headers, "account:read").await?;
+    let auth = require_account_read(&state, &headers, "account:read").await?;
     let limit = query.limit.unwrap_or(30).clamp(1, 100);
     let items = list_ledger(&state.pool, auth.user_id, query.before_id, limit)
         .await
@@ -214,8 +259,11 @@ fn key_view(row: &sqlx::postgres::PgRow) -> ApiKeyView {
 }
 
 /// `GET /v1/account/api-keys`.
-pub async fn list_api_keys(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
-    let auth = require_account(&state, &headers, "keys:read").await?;
+pub async fn list_api_keys(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let auth = require_account_read(&state, &headers, "keys:read").await?;
     let rows = sqlx::query(
         "SELECT id, name, key_prefix, last_four, scopes, created_at, last_used_at, expires_at, revoked_at
            FROM api_keys
@@ -243,7 +291,8 @@ pub async fn create_api_key(
     headers: HeaderMap,
     Json(request): Json<CreateApiKeyRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let auth = require_account(&state, &headers, "keys:write").await?;
+    let auth = require_account_write(&state, &headers, "keys:write").await?;
+    mutation_allowed(&state, auth.user_id, "api-key-create").await?;
     let profile = load_profile(&state, auth.user_id).await?;
     if !profile.email_verified {
         return Err(ApiError::forbidden(
@@ -258,13 +307,27 @@ pub async fn create_api_key(
             "Dê um nome para a API key.",
         ));
     }
+    let generated =
+        generate_api_key().map_err(|error| ApiError::internal(format!("key: {error}")))?;
+    let id = Uuid::new_v4();
+    // Lock the user row so concurrent requests cannot both pass the 20-key cap.
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(auth.user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| ApiError::internal(format!("db: {error}")))?;
     let count: (i64,) = sqlx::query_as(
         "SELECT COUNT(*)::BIGINT FROM api_keys
           WHERE user_id = $1 AND revoked_at IS NULL
             AND (expires_at IS NULL OR expires_at > now())",
     )
     .bind(auth.user_id)
-    .fetch_one(&state.pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|error| ApiError::internal(format!("db: {error}")))?;
     if count.0 >= 20 {
@@ -273,8 +336,6 @@ pub async fn create_api_key(
             "Limite de 20 API keys ativas atingido. Revogue uma antes de criar outra.",
         ));
     }
-    let generated = generate_api_key().map_err(|error| ApiError::internal(format!("key: {error}")))?;
-    let id = Uuid::new_v4();
     let inserted = sqlx::query(
         "INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, last_four, scopes, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, ARRAY['inference']::TEXT[], now() + interval '365 days')
@@ -286,9 +347,12 @@ pub async fn create_api_key(
     .bind(&generated.prefix)
     .bind(&generated.hash)
     .bind(&generated.last_four)
-    .fetch_one(&state.pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    tx.commit()
+        .await
+        .map_err(|error| ApiError::internal(format!("db: {error}")))?;
     let view = key_view(&inserted);
     crate::audit::record(
         &state,
@@ -311,7 +375,8 @@ pub async fn revoke_api_key(
     headers: HeaderMap,
     Path(key_id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
-    let auth = require_account(&state, &headers, "keys:write").await?;
+    let auth = require_account_write(&state, &headers, "keys:write").await?;
+    mutation_allowed(&state, auth.user_id, "api-key-revoke").await?;
     let result = sqlx::query(
         "UPDATE api_keys SET revoked_at = now()
           WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
@@ -337,6 +402,52 @@ pub async fn revoke_api_key(
     )
     .await;
     Ok(Json(json!({ "revoked": true })))
+}
+
+/// `POST /v1/auth/logout` — revokes the browser session used by the site
+/// console and clears its cookies. Requires the same Origin + CSRF header as
+/// every cookie-authenticated mutation; idempotent when already signed out.
+pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+    if !crate::auth::web_write_allowed(&state, &headers) {
+        return Err(ApiError::forbidden(
+            "invalid_csrf",
+            "Origem ou token CSRF inválido.",
+        ));
+    }
+    let mut user_id = None;
+    if let Some((resolved_user_id, token)) = resolve_browser_session(&state, &headers).await? {
+        user_id = Some(resolved_user_id);
+        crate::auth::session::revoke_browser_session(&state, &token)
+            .await
+            .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    }
+    if let Some(user_id) = user_id {
+        crate::audit::record(
+            &state,
+            Some(user_id),
+            "auth.logout",
+            None,
+            None,
+            json!({ "method": "web" }),
+        )
+        .await;
+    }
+    let mut response = Json(json!({ "ok": true })).into_response();
+    for cookie in [
+        clear_session_cookie(&state.config.public_api_url),
+        clear_csrf_cookie(&state.config.public_api_url),
+        legacy_session_cookie_expired(),
+        legacy_csrf_cookie_expired(),
+    ] {
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
+    }
+    response.headers_mut().insert(
+        HeaderName::from_static("clear-site-data"),
+        HeaderValue::from_static("\"cache\", \"cookies\", \"storage\""),
+    );
+    Ok(response)
 }
 
 /// Converts a USD amount to micro-USD (helper for tests/docs).

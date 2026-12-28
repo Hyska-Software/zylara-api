@@ -65,18 +65,34 @@ impl AppState {
     }
 }
 
+/// TLS client config shared by every outbound HTTPS call.
+///
+/// Uses rustls with the `aws_lc_rs` provider and `prefer-post-quantum`: the
+/// hybrid `X25519MLKEM768` group is offered first and peers without ML-KEM
+/// still negotiate X25519/P-256. Certificate validation stays on webpki roots.
+pub fn pq_tls_config() -> rustls::ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .expect("versões TLS padrão do rustls")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
+/// Base builder for reqwest clients that must speak the post-quantum TLS stack.
+pub fn tls_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().use_preconfigured_tls(pq_tls_config())
+}
+
 pub fn default_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    tls_client_builder()
         .connect_timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("ZylaraAI-Gateway/", env!("CARGO_PKG_VERSION")))
         .build()
-        .unwrap_or_else(|_| {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        })
+        .expect("cliente HTTP com TLS pós-quântico inválido")
 }
 
 pub async fn connect_db(database_url: &str) -> anyhow::Result<PgPool> {
@@ -136,4 +152,24 @@ pub fn spawn_cleanup_loop(state: AppState) {
             state.health.record_cleanup(started, error.is_none());
         }
     });
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    #[test]
+    fn pq_tls_provider_prefers_x25519_mlkem768() {
+        let groups = rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS;
+        assert!(
+            groups
+                .iter()
+                .any(|group| group.name() == rustls::NamedGroup::X25519MLKEM768),
+            "provider aws_lc_rs sem X25519MLKEM768"
+        );
+        let _ = pq_tls_config();
+        let _ = tls_client_builder()
+            .build()
+            .expect("cliente TLS pós-quântico inválido");
+    }
 }

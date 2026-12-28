@@ -84,10 +84,7 @@ pub async fn handle_proxy(
     response
 }
 
-fn map_plan_error(
-    error: PlanError,
-    snapshot: &crate::credits::quota::WalletSnapshot,
-) -> ApiError {
+fn map_plan_error(error: PlanError, snapshot: &crate::credits::quota::WalletSnapshot) -> ApiError {
     match error {
         PlanError::InvalidPrice => ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -118,7 +115,8 @@ fn map_plan_error(
 fn map_hold_error(error: HoldError, required: i64) -> ApiError {
     match error {
         HoldError::InsufficientCredits {
-            available_micro_usd, ..
+            available_micro_usd,
+            ..
         } => ApiError::insufficient_credits(required, available_micro_usd),
         HoldError::QuotaExceeded { reset_at } => {
             ApiError::quota_exceeded(Some(reset_at.to_rfc3339()))
@@ -221,7 +219,9 @@ fn build_usage_record(
         usage_estimated,
         http_status,
         error_code,
-        latency_ms: Some(i64::try_from(ctx.started_instant.elapsed().as_millis()).unwrap_or(i64::MAX)),
+        latency_ms: Some(
+            i64::try_from(ctx.started_instant.elapsed().as_millis()).unwrap_or(i64::MAX),
+        ),
         ttft_ms,
         started_at: ctx.started_at,
         finished_at: Utc::now(),
@@ -352,11 +352,7 @@ async fn finalize_hold(
     }
 }
 
-async fn record_failure(
-    ctx: &SettlementContext,
-    http_status: Option<i32>,
-    error_code: &str,
-) {
+async fn record_failure(ctx: &SettlementContext, http_status: Option<i32>, error_code: &str) {
     let latency_ms = i64::try_from(ctx.started_instant.elapsed().as_millis()).unwrap_or(i64::MAX);
     tracing::warn!(
         target: "zylara_api::inference",
@@ -399,6 +395,7 @@ async fn proxy_inner(
     let api_auth = require_api_key(state, headers).await?;
     let allowed = crate::rate_limit::check_shared(
         &state.pool,
+        &state.config.crypto,
         &format!("infer:{}", api_auth.api_key_id),
         state.config.inference_rpm,
         Duration::from_secs(60),
@@ -442,11 +439,9 @@ async fn proxy_inner(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string)
-            .ok_or_else(|| {
-                ApiError::bad_request("invalid_request", "Informe o campo `model`.")
-            })?,
+            .ok_or_else(|| ApiError::bad_request("invalid_request", "Informe o campo `model`."))?,
     };
-    if model_id.is_empty() {
+    if model_id.is_empty() || model_id.chars().count() > 200 {
         return Err(ApiError::bad_request(
             "invalid_request",
             "Informe um modelo válido.",
@@ -464,7 +459,10 @@ async fn proxy_inner(
         ));
     }
     let model: &ModelRow = registry.get(&model_id).ok_or_else(|| {
-        ApiError::not_found("model_not_found", format!("Modelo desconhecido: {model_id}"))
+        ApiError::not_found(
+            "model_not_found",
+            format!("Modelo desconhecido: {model_id}"),
+        )
     })?;
     if !model.supports_protocol(protocol.as_str()) {
         return Err(ApiError::bad_request(
@@ -531,13 +529,7 @@ async fn proxy_inner(
     };
 
     let stream = is_stream(protocol, &body, request.google_action.as_deref());
-    apply_request_plan(
-        protocol,
-        &mut body,
-        &model.upstream_model,
-        &plan,
-        stream,
-    );
+    apply_request_plan(protocol, &mut body, &model.upstream_model, &plan, stream);
     let url = match build_upstream_url(
         &target,
         protocol,
@@ -684,6 +676,7 @@ async fn proxy_inner(
         let mut response = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, upstream_content_type)
+            .header(header::CACHE_CONTROL, "no-store")
             .body(Body::from(bytes))
             .map_err(|error| ApiError::internal(format!("resposta: {error}")))?;
         if let Ok(value) = HeaderValue::from_str(request_id) {
@@ -707,7 +700,7 @@ async fn proxy_inner(
     let mut response = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, upstream_content_type)
-        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CACHE_CONTROL, "no-store")
         .header("x-accel-buffering", "no")
         .body(Body::from_stream(ReceiverStream::new(rx)))
         .map_err(|error| ApiError::internal(format!("resposta: {error}")))?;

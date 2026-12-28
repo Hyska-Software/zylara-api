@@ -2,6 +2,10 @@
 
 FROM rust:1.89-bookworm AS builder
 WORKDIR /app
+# aws-lc-rs (provider TLS pós-quântico do rustls) compila C/asm com CMake e Clang.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake clang \
+    && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY askama.toml ./
 COPY config ./config

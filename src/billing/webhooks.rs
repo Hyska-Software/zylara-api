@@ -37,6 +37,7 @@ struct PurchaseRow {
     user_id: Uuid,
     pack_id: String,
     amount_cents: i64,
+    currency: String,
     credits_micro_usd: i64,
     refunded_amount_cents: i64,
     disputed_amount_cents: i64,
@@ -51,7 +52,7 @@ async fn load_purchase_for_update(
     id: Uuid,
 ) -> anyhow::Result<Option<PurchaseRow>> {
     let row = sqlx::query(
-        "SELECT id, user_id, pack_id, amount_cents, credits_micro_usd,
+        "SELECT id, user_id, pack_id, amount_cents, currency, credits_micro_usd,
                 refunded_amount_cents, disputed_amount_cents
            FROM purchases
           WHERE id = $1
@@ -66,10 +67,53 @@ async fn load_purchase_for_update(
         user_id: row.get("user_id"),
         pack_id: row.get("pack_id"),
         amount_cents: row.get("amount_cents"),
+        currency: row.get("currency"),
         credits_micro_usd: row.get("credits_micro_usd"),
         refunded_amount_cents: row.get("refunded_amount_cents"),
         disputed_amount_cents: row.get("disputed_amount_cents"),
     }))
+}
+
+/// Cross-checks the signed Checkout Session object against the local purchase
+/// row before crediting anything. `amount_subtotal` is used (falling back to
+/// `amount_total`) because automatic tax makes `amount_total` larger than the
+/// pack price while the line-item subtotal still matches `purchase.amount_cents`.
+fn validate_checkout_session(purchase: &PurchaseRow, object: &Value) -> Result<(), &'static str> {
+    let metadata = object
+        .get("metadata")
+        .and_then(Value::as_object)
+        .ok_or("missing_metadata")?;
+    let metadata_matches = |key: &str, expected: &str| {
+        metadata
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|value| value == expected)
+    };
+    if !metadata_matches("purchase_id", &purchase.id.to_string()) {
+        return Err("purchase_mismatch");
+    }
+    if !metadata_matches("user_id", &purchase.user_id.to_string()) {
+        return Err("user_mismatch");
+    }
+    if !metadata_matches("pack_id", &purchase.pack_id) {
+        return Err("pack_mismatch");
+    }
+    let currency = object
+        .get("currency")
+        .and_then(Value::as_str)
+        .ok_or("missing_currency")?;
+    if !currency.eq_ignore_ascii_case(&purchase.currency) {
+        return Err("currency_mismatch");
+    }
+    let amount = object
+        .get("amount_subtotal")
+        .and_then(Value::as_i64)
+        .or_else(|| object.get("amount_total").and_then(Value::as_i64))
+        .ok_or("missing_amount")?;
+    if amount != purchase.amount_cents {
+        return Err("amount_mismatch");
+    }
+    Ok(())
 }
 
 /// Finds a purchase by Stripe object identifiers. Lookups use blind indexes;
@@ -127,7 +171,11 @@ async fn find_purchase_id(
 }
 
 /// Proportional reversal (round half up), never above the original credits.
-pub fn prorated_refund_credits(credits_micro_usd: i64, refund_cents: i64, amount_cents: i64) -> i64 {
+pub fn prorated_refund_credits(
+    credits_micro_usd: i64,
+    refund_cents: i64,
+    amount_cents: i64,
+) -> i64 {
     if refund_cents <= 0 || amount_cents <= 0 || credits_micro_usd <= 0 {
         return 0;
     }
@@ -137,7 +185,10 @@ pub fn prorated_refund_credits(credits_micro_usd: i64, refund_cents: i64, amount
 }
 
 fn string_field<'a>(object: &'a Value, key: &str) -> Option<&'a str> {
-    object.get(key).and_then(Value::as_str).filter(|value| !value.is_empty())
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
 }
 
 fn payment_intent_of(object: &Value) -> Option<String> {
@@ -157,8 +208,8 @@ async fn handle_checkout_paid(
     let session_id = string_field(object, "id").unwrap_or_default();
     let payment_intent = payment_intent_of(object);
     let payment_status = string_field(object, "payment_status").unwrap_or_default();
-    let session_hash = (!session_id.is_empty())
-        .then(|| state.config.crypto.stripe_session_hash(session_id));
+    let session_hash =
+        (!session_id.is_empty()).then(|| state.config.crypto.stripe_session_hash(session_id));
     let payment_intent_hash = payment_intent
         .as_deref()
         .map(|value| state.config.crypto.stripe_payment_intent_hash(value));
@@ -179,6 +230,25 @@ async fn handle_checkout_paid(
         .await?;
         tx.commit().await?;
         return Ok(format!("pending_payment:{payment_status}"));
+    }
+    if let Err(reason) = validate_checkout_session(&purchase, object) {
+        tx.rollback().await?;
+        tracing::error!(
+            purchase_id = %purchase.id,
+            event_type,
+            reason,
+            "webhook Stripe divergente; crédito recusado"
+        );
+        crate::audit::record(
+            state,
+            Some(purchase.user_id),
+            "billing.webhook_rejected",
+            None,
+            None,
+            json!({ "purchaseId": purchase.id, "reason": reason, "eventType": event_type }),
+        )
+        .await;
+        return Ok(format!("rejected:{reason}"));
     }
     let result = apply_ledger_movement_tx(
         &mut tx,
@@ -227,8 +297,7 @@ async fn handle_refund(state: &AppState, object: &Value) -> anyhow::Result<Strin
     if amount_refunded <= 0 {
         return Ok("ignored:no_refund_amount".into());
     }
-    let Some(purchase_id) =
-        find_purchase_id(state, None, payment_intent.as_deref(), None).await?
+    let Some(purchase_id) = find_purchase_id(state, None, payment_intent.as_deref(), None).await?
     else {
         return Ok("ignored:unknown_purchase".into());
     };
@@ -242,11 +311,8 @@ async fn handle_refund(state: &AppState, object: &Value) -> anyhow::Result<Strin
         tx.commit().await?;
         return Ok("already_processed".into());
     }
-    let credits_to_reverse = prorated_refund_credits(
-        purchase.credits_micro_usd,
-        delta,
-        purchase.amount_cents,
-    );
+    let credits_to_reverse =
+        prorated_refund_credits(purchase.credits_micro_usd, delta, purchase.amount_cents);
     let charge_hash = state.config.crypto.blind_index("stripe-charge", &charge_id);
     let result = apply_ledger_movement_tx(
         &mut tx,
@@ -287,20 +353,22 @@ async fn handle_refund(state: &AppState, object: &Value) -> anyhow::Result<Strin
 
 async fn handle_dispute_created(state: &AppState, object: &Value) -> anyhow::Result<String> {
     let dispute_id = string_field(object, "id").unwrap_or_default().to_string();
-    let charge_id = string_field(object, "charge").unwrap_or_default().to_string();
+    let charge_id = string_field(object, "charge")
+        .unwrap_or_default()
+        .to_string();
     let amount = object.get("amount").and_then(Value::as_i64).unwrap_or(0);
     if dispute_id.is_empty() || amount <= 0 {
         return Ok("ignored:empty_dispute".into());
     }
     let mut payment_intent = payment_intent_of(object);
     if payment_intent.is_none() && !charge_id.is_empty() {
-        let stripe = StripeClient::new(&state.config)
-            .ok_or_else(|| anyhow::anyhow!("dispute sem payment_intent e Stripe não configurado"))?;
+        let stripe = StripeClient::new(&state.config).ok_or_else(|| {
+            anyhow::anyhow!("dispute sem payment_intent e Stripe não configurado")
+        })?;
         let charge = stripe.fetch_charge(&charge_id).await?;
         payment_intent = payment_intent_of(&charge);
     }
-    let Some(purchase_id) =
-        find_purchase_id(state, None, payment_intent.as_deref(), None).await?
+    let Some(purchase_id) = find_purchase_id(state, None, payment_intent.as_deref(), None).await?
     else {
         return Ok("ignored:unknown_purchase".into());
     };
@@ -310,11 +378,7 @@ async fn handle_dispute_created(state: &AppState, object: &Value) -> anyhow::Res
         .ok_or_else(|| anyhow::anyhow!("purchase {purchase_id} não encontrada"))?;
     let target_disputed = amount.min(purchase.amount_cents);
     let delta = target_disputed.saturating_sub(purchase.disputed_amount_cents);
-    let credits = prorated_refund_credits(
-        purchase.credits_micro_usd,
-        delta,
-        purchase.amount_cents,
-    );
+    let credits = prorated_refund_credits(purchase.credits_micro_usd, delta, purchase.amount_cents);
     let dispute_hash = state
         .config
         .crypto
@@ -364,7 +428,9 @@ async fn handle_dispute_created(state: &AppState, object: &Value) -> anyhow::Res
 
 async fn handle_dispute_closed(state: &AppState, object: &Value) -> anyhow::Result<String> {
     let dispute_id = string_field(object, "id").unwrap_or_default().to_string();
-    let status = string_field(object, "status").unwrap_or_default().to_string();
+    let status = string_field(object, "status")
+        .unwrap_or_default()
+        .to_string();
     let dispute_hash = state
         .config
         .crypto
@@ -442,13 +508,8 @@ async fn process_event(state: &AppState, event: &StripeEvent) -> anyhow::Result<
             let metadata = object.get("metadata");
             let session_id = string_field(object, "id");
             let payment_intent = payment_intent_of(object);
-            let Some(purchase_id) = find_purchase_id(
-                state,
-                session_id,
-                payment_intent.as_deref(),
-                metadata,
-            )
-            .await?
+            let Some(purchase_id) =
+                find_purchase_id(state, session_id, payment_intent.as_deref(), metadata).await?
             else {
                 return Ok("ignored:unknown_purchase".into());
             };
@@ -458,13 +519,8 @@ async fn process_event(state: &AppState, event: &StripeEvent) -> anyhow::Result<
             let metadata = object.get("metadata");
             let session_id = string_field(object, "id");
             let payment_intent = payment_intent_of(object);
-            let Some(purchase_id) = find_purchase_id(
-                state,
-                session_id,
-                payment_intent.as_deref(),
-                metadata,
-            )
-            .await?
+            let Some(purchase_id) =
+                find_purchase_id(state, session_id, payment_intent.as_deref(), metadata).await?
             else {
                 return Ok("ignored:unknown_purchase".into());
             };
@@ -559,7 +615,10 @@ pub async fn stripe_webhook(
     match claim_event(&state, &event).await {
         Ok(true) => {}
         Ok(false) => {
-            return (StatusCode::OK, Json(json!({ "received": true, "duplicate": true })))
+            return (
+                StatusCode::OK,
+                Json(json!({ "received": true, "duplicate": true })),
+            )
                 .into_response();
         }
         Err(error) => {
@@ -585,7 +644,11 @@ pub async fn stripe_webhook(
             .execute(&state.pool)
             .await;
             tracing::info!(event = %event.id, event_type = %event.event_type, outcome = %outcome, "webhook Stripe processado");
-            (StatusCode::OK, Json(json!({ "received": true, "outcome": outcome }))).into_response()
+            (
+                StatusCode::OK,
+                Json(json!({ "received": true, "outcome": outcome })),
+            )
+                .into_response()
         }
         Err(error) => {
             let detail = truncate(&format!("{error:#}"), 500);
@@ -619,6 +682,59 @@ mod tests {
         assert_eq!(prorated_refund_credits(10_000_000, 333, 1000), 3_330_000);
         assert_eq!(prorated_refund_credits(10_000_000, 0, 1000), 0);
         assert_eq!(prorated_refund_credits(10_000_000, 2000, 1000), 10_000_000);
+    }
+
+    #[test]
+    fn checkout_validation_requires_matching_metadata_amount_and_currency() {
+        let purchase = PurchaseRow {
+            id: Uuid::new_v4(),
+            user_id: Uuid::new_v4(),
+            pack_id: "credits-10".into(),
+            amount_cents: 1000,
+            currency: "usd".into(),
+            credits_micro_usd: 10_000_000,
+            refunded_amount_cents: 0,
+            disputed_amount_cents: 0,
+        };
+        let valid = json!({
+            "metadata": {
+                "purchase_id": purchase.id.to_string(),
+                "user_id": purchase.user_id.to_string(),
+                "pack_id": "credits-10"
+            },
+            "currency": "usd",
+            "amount_subtotal": 1000,
+            "amount_total": 1100
+        });
+        assert!(validate_checkout_session(&purchase, &valid).is_ok());
+
+        let mut wrong_amount = valid.clone();
+        wrong_amount["amount_subtotal"] = json!(999);
+        assert_eq!(
+            validate_checkout_session(&purchase, &wrong_amount),
+            Err("amount_mismatch")
+        );
+
+        let mut wrong_currency = valid.clone();
+        wrong_currency["currency"] = json!("eur");
+        assert_eq!(
+            validate_checkout_session(&purchase, &wrong_currency),
+            Err("currency_mismatch")
+        );
+
+        let mut wrong_user = valid.clone();
+        wrong_user["metadata"]["user_id"] = json!(Uuid::new_v4().to_string());
+        assert_eq!(
+            validate_checkout_session(&purchase, &wrong_user),
+            Err("user_mismatch")
+        );
+
+        let mut missing_metadata = valid.clone();
+        missing_metadata.as_object_mut().unwrap().remove("metadata");
+        assert_eq!(
+            validate_checkout_session(&purchase, &missing_metadata),
+            Err("missing_metadata")
+        );
     }
 
     #[test]

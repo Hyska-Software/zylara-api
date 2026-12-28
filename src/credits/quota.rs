@@ -127,10 +127,11 @@ pub async fn load_wallet_snapshot(pool: &PgPool, user_id: Uuid) -> Result<Wallet
     .await;
 
     // Make sure a wallet row exists for every account.
-    let _ = sqlx::query("INSERT INTO wallets (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING")
-        .bind(user_id)
-        .execute(pool)
-        .await;
+    let _ =
+        sqlx::query("INSERT INTO wallets (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING")
+            .bind(user_id)
+            .execute(pool)
+            .await;
 
     let period = current_month_period(Utc::now());
     let limits = load_limits(pool, user_id).await?;
@@ -173,9 +174,11 @@ pub async fn load_wallet_snapshot(pool: &PgPool, user_id: Uuid) -> Result<Wallet
     let available = balance.saturating_sub(held);
     let monthly_spent = spent.0;
     let monthly_held = monthly_held.0;
-    let monthly_remaining = limits
-        .monthly_limit_micro_usd
-        .map(|limit| limit.saturating_sub(monthly_spent).saturating_sub(monthly_held));
+    let monthly_remaining = limits.monthly_limit_micro_usd.map(|limit| {
+        limit
+            .saturating_sub(monthly_spent)
+            .saturating_sub(monthly_held)
+    });
     let threshold = limits.effective_low_balance_threshold();
     Ok(WalletSnapshot {
         balance_micro_usd: balance,

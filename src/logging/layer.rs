@@ -15,7 +15,9 @@ use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
 use uuid::Uuid;
 
-use super::sanitize::{finalize_metadata, insert_field, is_sensitive_key, sanitize_text, MAX_MESSAGE_CHARS};
+use super::sanitize::{
+    finalize_metadata, insert_field, is_sensitive_key, sanitize_text, MAX_MESSAGE_CHARS,
+};
 
 #[derive(Debug, Clone)]
 pub struct LogRecord {
@@ -42,12 +44,7 @@ pub struct LogRecord {
 impl LogRecord {
     /// Usado nos testes de persistência para montar um registro completo.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        occurred_at: DateTime<Utc>,
-        level: &str,
-        target: &str,
-        message: &str,
-    ) -> Self {
+    pub fn new(occurred_at: DateTime<Utc>, level: &str, target: &str, message: &str) -> Self {
         Self {
             occurred_at,
             level: level.to_string(),
@@ -89,11 +86,7 @@ impl Visit for JsonVisitor<'_> {
     fn record_f64(&mut self, field: &Field, value: f64) {
         match Number::from_f64(value) {
             Some(number) => insert_field(self.fields, field.name(), Value::Number(number)),
-            None => insert_field(
-                self.fields,
-                field.name(),
-                Value::String(value.to_string()),
-            ),
+            None => insert_field(self.fields, field.name(), Value::String(value.to_string())),
         }
     }
 
@@ -104,11 +97,7 @@ impl Visit for JsonVisitor<'_> {
     fn record_u64(&mut self, field: &Field, value: u64) {
         match i64::try_from(value) {
             Ok(signed) => insert_field(self.fields, field.name(), Value::Number(signed.into())),
-            Err(_) => insert_field(
-                self.fields,
-                field.name(),
-                Value::String(value.to_string()),
-            ),
+            Err(_) => insert_field(self.fields, field.name(), Value::String(value.to_string())),
         }
     }
 
@@ -159,7 +148,8 @@ where
         let mut fields = Map::new();
         attrs.record(&mut JsonVisitor::new(&mut fields));
         if let Some(span) = ctx.span(id) {
-            span.extensions_mut().insert(SpanFieldBag(Mutex::new(fields)));
+            span.extensions_mut()
+                .insert(SpanFieldBag(Mutex::new(fields)));
         }
     }
 

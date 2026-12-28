@@ -340,11 +340,7 @@ async fn send(app: &Router, mut request: Request<Body>) -> (StatusCode, HeaderMa
             .extensions_mut()
             .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
     }
-    let response = app
-        .clone()
-        .oneshot(request)
-        .await
-        .expect("router response");
+    let response = app.clone().oneshot(request).await.expect("router response");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response
@@ -373,17 +369,34 @@ fn post_form_request(uri: &str, pairs: &[(&str, &str)], headers: &[(&str, &str)]
         .method(Method::POST)
         .uri(uri)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    let has_origin_signal = headers.iter().any(|(name, _)| {
+        name.eq_ignore_ascii_case("origin") || name.eq_ignore_ascii_case("sec-fetch-site")
+    });
+    if !has_origin_signal {
+        builder = builder.header(header::ORIGIN, "http://localhost:8080");
+    }
     for (name, value) in headers {
         builder = builder.header(*name, *value);
     }
     builder.body(Body::from(form_body(pairs))).unwrap()
 }
 
-fn post_json_request(
+fn post_form_request_without_origin(
     uri: &str,
-    body: &Value,
+    pairs: &[(&str, &str)],
     headers: &[(&str, &str)],
 ) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder.body(Body::from(form_body(pairs))).unwrap()
+}
+
+fn post_json_request(uri: &str, body: &Value, headers: &[(&str, &str)]) -> Request<Body> {
     let mut builder = Request::builder()
         .method(Method::POST)
         .uri(uri)
@@ -454,7 +467,8 @@ struct UserSession {
     user_id: Uuid,
 }
 
-const SCOPES: &str = "account:read account:write usage:read billing:read keys:read keys:write offline_access";
+const SCOPES: &str =
+    "account:read account:write usage:read billing:read keys:read keys:write offline_access";
 
 async fn fetch_csrf(env: &TestEnv, path: &str) -> (String, String) {
     let (status, headers, body) = send(&env.app, get_request(path, &[])).await;
@@ -479,6 +493,26 @@ fn token_from_mail(body: &str) -> String {
         .decode_utf8()
         .expect("token utf8")
         .to_string()
+}
+
+/// Forgot-password e-mails are sent asynchronously; wait for the Nth reset
+/// message (excluding the signup verification e-mail sent earlier).
+async fn wait_for_mail_token(env: &TestEnv, to: &str, count: usize) -> String {
+    for _ in 0..200 {
+        let mails: Vec<_> = env
+            .mailer
+            .sent()
+            .into_iter()
+            .filter(|mail| {
+                mail.to.eq_ignore_ascii_case(to) && mail.body.contains("/reset-password?token=")
+            })
+            .collect();
+        if let Some(mail) = mails.get(count.saturating_sub(1)) {
+            return token_from_mail(&mail.body);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("e-mail de reset #{count} para {to} não foi enviado a tempo");
 }
 
 async fn bootstrap_user(env: &TestEnv, email: &str) -> UserSession {
@@ -614,7 +648,10 @@ async fn bootstrap_user(env: &TestEnv, email: &str) -> UserSession {
         format!("http://localhost{location}")
     };
     let code = query_param(&location, "code").expect("authorization code");
-    assert_eq!(query_param(&location, "state").as_deref(), Some("state-test"));
+    assert_eq!(
+        query_param(&location, "state").as_deref(),
+        Some("state-test")
+    );
 
     let (status, _, body) = send(
         &env.app,
@@ -631,14 +668,22 @@ async fn bootstrap_user(env: &TestEnv, email: &str) -> UserSession {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "token exchange: {}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "token exchange: {}",
+        String::from_utf8_lossy(&body)
+    );
     let tokens: Value = serde_json::from_slice(&body).unwrap();
     let access_token = tokens["access_token"].as_str().unwrap().to_string();
     let refresh_token = tokens["refresh_token"].as_str().unwrap().to_string();
 
     let (status, _, me) = send(
         &env.app,
-        get_request("/v1/account/me", &[("authorization", &bearer(&access_token))]),
+        get_request(
+            "/v1/account/me",
+            &[("authorization", &bearer(&access_token))],
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -655,11 +700,7 @@ async fn bootstrap_user(env: &TestEnv, email: &str) -> UserSession {
 }
 
 async fn path_parameter_get(app: &Router, uri: &str, token: &str) -> (StatusCode, Value) {
-    let (status, _, body) = send(
-        app,
-        get_request(uri, &[("authorization", &bearer(token))]),
-    )
-    .await;
+    let (status, _, body) = send(app, get_request(uri, &[("authorization", &bearer(token))])).await;
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
@@ -677,7 +718,8 @@ async fn oauth_desktop_refresh_revocation_and_api_keys_flow() {
     let session = bootstrap_user(&env, "alice@example.com").await;
 
     // Overview starts empty.
-    let (status, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    let (status, overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(overview["credits"]["balanceMicros"], 0);
     assert_eq!(overview["apiKeyConfigured"], false);
@@ -717,11 +759,13 @@ async fn oauth_desktop_refresh_revocation_and_api_keys_flow() {
     assert_eq!(created["key"]["lastFour"].as_str().unwrap().len(), 4);
     assert!(created["key"].get("hash").is_none());
 
-    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    let (_, overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
     assert_eq!(overview["apiKeyConfigured"], true);
 
     // List keys never exposes the secret.
-    let (_, list) = path_parameter_get(&env.app, "/v1/account/api-keys", &session.access_token).await;
+    let (_, list) =
+        path_parameter_get(&env.app, "/v1/account/api-keys", &session.access_token).await;
     assert_eq!(list["items"].as_array().unwrap().len(), 1);
     assert!(!list.to_string().contains(&secret));
 
@@ -742,7 +786,10 @@ async fn oauth_desktop_refresh_revocation_and_api_keys_flow() {
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let rotated: Value = serde_json::from_slice(&body).unwrap();
     let new_access = rotated["access_token"].as_str().unwrap().to_string();
-    assert_ne!(rotated["refresh_token"].as_str().unwrap(), session.refresh_token);
+    assert_ne!(
+        rotated["refresh_token"].as_str().unwrap(),
+        session.refresh_token
+    );
 
     // Reusing the old refresh token revokes the whole family and all access tokens.
     let (status, _, body) = send(
@@ -759,14 +806,24 @@ async fn oauth_desktop_refresh_revocation_and_api_keys_flow() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"], "invalid_grant");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"],
+        "invalid_grant"
+    );
 
     let (status, _, _) = send(
         &env.app,
-        get_request("/v1/account/overview", &[("authorization", &bearer(&new_access))]),
+        get_request(
+            "/v1/account/overview",
+            &[("authorization", &bearer(&new_access))],
+        ),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "family revoked after reuse");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "family revoked after reuse"
+    );
 
     // API keys remain usable even after the desktop session is revoked.
     let (status, _, _body) = send(
@@ -777,10 +834,14 @@ async fn oauth_desktop_refresh_revocation_and_api_keys_flow() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "revoked access token can't manage keys");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "revoked access token can't manage keys"
+    );
 
-    // Logout clears the browser session.
-    let (status, headers, _) = send(
+    // Logout without Origin/CSRF is rejected and keeps the session alive.
+    let (status, _, _) = send(
         &env.app,
         Request::builder()
             .method(Method::POST)
@@ -790,8 +851,28 @@ async fn oauth_desktop_refresh_revocation_and_api_keys_flow() {
             .unwrap(),
     )
     .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Logout with Origin + CSRF clears the browser session and cookies.
+    let (status, headers, _) = send(
+        &env.app,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/logout")
+            .header("cookie", &session.cookie)
+            .header("origin", "http://localhost:8080")
+            .header("x-zylara-csrf", "1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert!(cookie_pair(&headers, "zyl_session").ends_with("zyl_session="));
+    assert!(headers
+        .get("clear-site-data")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .contains("cookies"));
 }
 
 #[tokio::test]
@@ -804,7 +885,8 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
     let session = bootstrap_user(&env, "billing@example.com").await;
 
     // Packs list.
-    let (status, packs) = path_parameter_get(&env.app, "/v1/billing/packs", &session.access_token).await;
+    let (status, packs) =
+        path_parameter_get(&env.app, "/v1/billing/packs", &session.access_token).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(packs["packs"].as_array().unwrap().len(), 4);
     assert_eq!(packs["currency"], "usd");
@@ -823,9 +905,23 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
     let checkout: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(checkout["url"], "https://checkout.stripe.test/cs_test_1");
     let purchase_id = checkout["purchaseId"].as_str().unwrap().to_string();
-    let stripe_form = env.mock.stripe_last_checkout.lock().unwrap().clone().expect("stripe checkout form");
-    assert_eq!(stripe_form.get("metadata[purchase_id]").map(String::as_str), Some(purchase_id.as_str()));
-    assert_eq!(stripe_form.get("line_items[0][price_data][unit_amount]").map(String::as_str), Some("1000"));
+    let stripe_form = env
+        .mock
+        .stripe_last_checkout
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("stripe checkout form");
+    assert_eq!(
+        stripe_form.get("metadata[purchase_id]").map(String::as_str),
+        Some(purchase_id.as_str())
+    );
+    assert_eq!(
+        stripe_form
+            .get("line_items[0][price_data][unit_amount]")
+            .map(String::as_str),
+        Some("1000")
+    );
     assert_eq!(stripe_form.get("mode").map(String::as_str), Some("payment"));
 
     // Paid webhook via Checkout completion.
@@ -836,7 +932,14 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
             "id": "cs_test_1",
             "payment_status": "paid",
             "payment_intent": "pi_test_1",
-            "metadata": { "purchase_id": purchase_id }
+            "currency": "usd",
+            "amount_subtotal": 1000,
+            "amount_total": 1100,
+            "metadata": {
+                "purchase_id": purchase_id.clone(),
+                "user_id": session.user_id.to_string(),
+                "pack_id": "credits-10"
+            }
         }}
     });
     let send_webhook = |event: &Value, _event_id: &str| {
@@ -856,21 +959,38 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
         let app = env.app.clone();
         async move {
             let (status, _, body) = send(&app, request).await;
-            (status, serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null))
+            (
+                status,
+                serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+            )
         }
     };
+    // A signed event whose amount does not match the purchase is rejected and
+    // never credits the wallet (even before the valid event arrives).
+    let mut mismatch_event = paid_event.clone();
+    mismatch_event["id"] = json!("evt_mismatch_1");
+    mismatch_event["data"]["object"]["amount_subtotal"] = json!(1);
+    let (status, body) = send_webhook(&mismatch_event, "evt_mismatch_1").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "rejected:amount_mismatch");
+    let (_, overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert_eq!(overview["credits"]["balanceMicros"], 0);
+
     let (status, body) = send_webhook(&paid_event, "evt_paid_1").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["outcome"], "credited");
 
-    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    let (_, overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
     assert_eq!(overview["credits"]["balanceMicros"], 10_000_000);
 
     // Same event again (Stripe retry) is deduped.
     let (status, body) = send_webhook(&paid_event, "evt_paid_1").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["duplicate"], true);
-    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    let (_, overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
     assert_eq!(overview["credits"]["balanceMicros"], 10_000_000);
 
     // A different event id with the same paid session is idempotent by purchase.
@@ -879,7 +999,8 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
     let (status, body) = send_webhook(&paid_event_retry, "evt_paid_retry").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["outcome"], "already_credited");
-    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    let (_, overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
     assert_eq!(overview["credits"]["balanceMicros"], 10_000_000);
 
     // Partial refund reverses credits proportionally.
@@ -896,7 +1017,8 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
     let (status, body) = send_webhook(&refund_event, "evt_refund_1").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["outcome"], "refunded");
-    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    let (_, overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
     assert_eq!(overview["credits"]["balanceMicros"], 5_000_000);
 
     // Duplicate refund with a new event id is not applied twice.
@@ -904,11 +1026,17 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
     refund_retry["id"] = json!("evt_refund_retry");
     let (status, body) = send_webhook(&refund_retry, "evt_refund_retry").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    let (_, overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
     assert_eq!(overview["credits"]["balanceMicros"], 5_000_000);
 
     // Ledger has purchase + refund entries.
-    let (_, ledger) = path_parameter_get(&env.app, "/v1/account/credits/ledger", &session.access_token).await;
+    let (_, ledger) = path_parameter_get(
+        &env.app,
+        "/v1/account/credits/ledger",
+        &session.access_token,
+    )
+    .await;
     let kinds: Vec<&str> = ledger["items"]
         .as_array()
         .unwrap()
@@ -971,14 +1099,16 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
         .fetch_all(&env.pool)
         .await
         .unwrap();
-    assert_eq!(kinds, vec![("catalog".to_string(),), ("prices".to_string(),)]);
+    assert_eq!(
+        kinds,
+        vec![("catalog".to_string(),), ("prices".to_string(),)]
+    );
     let models_dev_url = format!("{}/models.dev.json", env.mock_base);
-    let (source_urls,): (Value,) = sqlx::query_as(
-        "SELECT source_urls FROM model_sync_runs WHERE kind = 'catalog' LIMIT 1",
-    )
-    .fetch_one(&env.pool)
-    .await
-    .unwrap();
+    let (source_urls,): (Value,) =
+        sqlx::query_as("SELECT source_urls FROM model_sync_runs WHERE kind = 'catalog' LIMIT 1")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
     assert!(source_urls
         .as_array()
         .unwrap()
@@ -1019,7 +1149,12 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
         "type": "checkout.session.completed",
         "data": { "object": {
             "id": "cs_test_1", "payment_status": "paid", "payment_intent": "pi_infer_1",
-            "metadata": { "purchase_id": purchase_id }
+            "currency": "usd", "amount_subtotal": 1000, "amount_total": 1000,
+            "metadata": {
+                "purchase_id": purchase_id,
+                "user_id": session.user_id.to_string(),
+                "pack_id": "credits-10"
+            }
         }}
     }))
     .unwrap();
@@ -1047,7 +1182,11 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
     // Models require a valid API key.
     let (status, _, _) = send(&env.app, get_request("/v1/models", &[])).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (status, _, body) = send(&env.app, get_request("/v1/models", &[("authorization", &auth)])).await;
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/models", &[("authorization", &auth)]),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let models: Value = serde_json::from_slice(&body).unwrap();
     let listed: Vec<&str> = models["data"]
@@ -1110,7 +1249,12 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
         post_json_request("/v1/responses", &request_body, &[("authorization", &auth)]),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&streamed));
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&streamed)
+    );
     let text = String::from_utf8_lossy(&streamed);
     assert!(text.contains("response.output_text.delta"));
     assert!(text.contains("response.completed"));
@@ -1121,7 +1265,13 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
         .unwrap_or("")
         .starts_with("text/event-stream"));
 
-    let upstream_body = env.mock.upstream_last_body.lock().unwrap().clone().expect("upstream body");
+    let upstream_body = env
+        .mock
+        .upstream_last_body
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("upstream body");
     assert_eq!(upstream_body["model"], "gpt-test");
     assert!(upstream_body["max_output_tokens"].as_u64().is_some());
     assert_eq!(
@@ -1146,8 +1296,15 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let (usage_status, input_tokens, cache_read, output_tokens, _cost_twice, cost_micros, estimated) =
-        usage_row.expect("usage record");
+    let (
+        usage_status,
+        input_tokens,
+        cache_read,
+        output_tokens,
+        _cost_twice,
+        cost_micros,
+        estimated,
+    ) = usage_row.expect("usage record");
     assert_eq!(usage_status, "completed");
     assert_eq!(input_tokens, 80);
     assert_eq!(cache_read, 20);
@@ -1155,7 +1312,8 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
     assert_eq!(cost_micros, 200); // 80*1 + 20*1 + 10*10 micro-USD
     assert!(!estimated);
 
-    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    let (_, overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
     assert_eq!(overview["credits"]["balanceMicros"], 10_000_000 - 200);
     assert_eq!(overview["credits"]["heldMicros"], 0);
 
@@ -1202,7 +1360,12 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
         post_json_request("/v1/responses", &request_body, &[("authorization", &auth)]),
     )
     .await;
-    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        status,
+        StatusCode::PAYMENT_REQUIRED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
     let error: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(error["error"]["code"], "quota_exceeded");
 
@@ -1230,7 +1393,12 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
     assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
     let error: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(error["error"]["code"], "insufficient_credits");
-    assert!(error["error"]["details"]["requiredMicros"].as_i64().unwrap() > 0);
+    assert!(
+        error["error"]["details"]["requiredMicros"]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
 
     // Look up the key id to revoke it; revoked keys stop working.
     let key_rows: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM api_keys WHERE user_id = $1")
@@ -1248,7 +1416,11 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _, _) = send(&env.app, get_request("/v1/models", &[("authorization", &auth)])).await;
+    let (status, _, _) = send(
+        &env.app,
+        get_request("/v1/models", &[("authorization", &auth)]),
+    )
+    .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
@@ -1361,7 +1533,10 @@ async fn google_oidc_login_and_unverified_account_collision() {
     };
 
     let return_to = "/oauth/authorize?client_id=zylara-desktop&redirect_uri=http%3A%2F%2F127.0.0.1%3A5555%2Fauth%2Fcallback&response_type=code&scope=account%3Aread&state=s&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=S256";
-    let start_uri = format!("/auth/google/start?return_to={}", url::form_urlencoded::byte_serialize(return_to.as_bytes()).collect::<String>());
+    let start_uri = format!(
+        "/auth/google/start?return_to={}",
+        url::form_urlencoded::byte_serialize(return_to.as_bytes()).collect::<String>()
+    );
     let (status, headers, _) = send(&env.app, get_request(&start_uri, &[])).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     let location = headers
@@ -1372,7 +1547,10 @@ async fn google_oidc_login_and_unverified_account_collision() {
     let state = query_param(location, "state").expect("state");
     let nonce = query_param(location, "nonce").expect("nonce");
     let oidc_cookie = cookie_pair(&headers, "zyl_oidc");
-    assert_eq!(query_param(location, "code_challenge_method").as_deref(), Some("S256"));
+    assert_eq!(
+        query_param(location, "code_challenge_method").as_deref(),
+        Some("S256")
+    );
     *env.mock.google_nonce.lock().unwrap() = Some(nonce);
 
     let (status, headers, body) = send(
@@ -1383,8 +1561,16 @@ async fn google_oidc_login_and_unverified_account_collision() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&body));
-    let location = headers.get(header::LOCATION).and_then(|v| v.to_str().ok()).unwrap();
+    assert_eq!(
+        status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let location = headers
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
     assert!(location.starts_with("/oauth/authorize?"));
     let cookie = cookie_pair(&headers, "zyl_session");
 
@@ -1393,29 +1579,48 @@ async fn google_oidc_login_and_unverified_account_collision() {
     assert_eq!(status, StatusCode::OK);
     let html = String::from_utf8_lossy(&html);
     assert!(html.contains("guser@example.com"));
-    let user: (Option<String>, Option<String>, Option<chrono::DateTime<Utc>>) =
-        sqlx::query_as("SELECT email_enc, email_hash, email_verified_at FROM users LIMIT 1")
-            .fetch_one(&env.pool)
-            .await
-            .unwrap();
-    let email_enc = user.0.expect("encrypted email");
-    assert!(!email_enc.contains("guser@example.com"), "email must not be plaintext");
-    assert_eq!(
-        user.1.as_deref(),
-        Some(env.state.config.crypto.email_hash("guser@example.com").as_str())
-    );
-    assert!(user.2.is_some(), "Google-verified e-mail is marked verified");
-    let identity_count: (i64,) = sqlx::query_as("SELECT COUNT(*)::BIGINT FROM user_identities WHERE provider = 'google'")
+    let user: (
+        Option<String>,
+        Option<String>,
+        Option<chrono::DateTime<Utc>>,
+    ) = sqlx::query_as("SELECT email_enc, email_hash, email_verified_at FROM users LIMIT 1")
         .fetch_one(&env.pool)
         .await
         .unwrap();
+    let email_enc = user.0.expect("encrypted email");
+    assert!(
+        !email_enc.contains("guser@example.com"),
+        "email must not be plaintext"
+    );
+    assert_eq!(
+        user.1.as_deref(),
+        Some(
+            env.state
+                .config
+                .crypto
+                .email_hash("guser@example.com")
+                .as_str()
+        )
+    );
+    assert!(
+        user.2.is_some(),
+        "Google-verified e-mail is marked verified"
+    );
+    let identity_count: (i64,) =
+        sqlx::query_as("SELECT COUNT(*)::BIGINT FROM user_identities WHERE provider = 'google'")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
     assert_eq!(identity_count.0, 1);
 
     // A second Google login reuses the same user instead of duplicating it.
     let (status, headers, _) = send(&env.app, get_request(&start_uri, &[])).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     let oidc_cookie = cookie_pair(&headers, "zyl_oidc");
-    let location = headers.get(header::LOCATION).and_then(|v| v.to_str().ok()).unwrap();
+    let location = headers
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
     let state = query_param(location, "state").unwrap();
     *env.mock.google_nonce.lock().unwrap() = query_param(location, "nonce");
     let (status, _, _) = send(
@@ -1465,7 +1670,10 @@ async fn google_oidc_login_and_unverified_account_collision() {
     let (status, headers, _) = send(&env.app, get_request(&start_uri, &[])).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     let oidc_cookie = cookie_pair(&headers, "zyl_oidc");
-    let location = headers.get(header::LOCATION).and_then(|v| v.to_str().ok()).unwrap();
+    let location = headers
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
     let state = query_param(location, "state").unwrap();
     *env.mock.google_nonce.lock().unwrap() = query_param(location, "nonce");
     let (status, _, body) = send(
@@ -1483,7 +1691,10 @@ async fn google_oidc_login_and_unverified_account_collision() {
         .fetch_one(&env.pool)
         .await
         .unwrap();
-    assert_eq!(identities.0, 0, "unverified local account must not be linked");
+    assert_eq!(
+        identities.0, 0,
+        "unverified local account must not be linked"
+    );
 }
 
 #[tokio::test]
@@ -1497,15 +1708,14 @@ async fn oauth_revoke_accepts_standard_token_parameter() {
 
     let (status, _, body) = send(
         &env.app,
-        post_form_request(
-            "/oauth/revoke",
-            &[("token", &session.refresh_token)],
-            &[],
-        ),
+        post_form_request("/oauth/revoke", &[("token", &session.refresh_token)], &[]),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["revoked"], true);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["revoked"],
+        true
+    );
 
     let (status, _, _) = send(
         &env.app,
@@ -1515,7 +1725,11 @@ async fn oauth_revoke_accepts_standard_token_parameter() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "access token family revoked");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "access token family revoked"
+    );
 
     let (status, _, body) = send(
         &env.app,
@@ -1531,7 +1745,10 @@ async fn oauth_revoke_accepts_standard_token_parameter() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"], "invalid_grant");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"],
+        "invalid_grant"
+    );
 }
 
 #[tokio::test]
@@ -1549,6 +1766,22 @@ async fn login_and_signup_reject_missing_csrf_and_cross_site_origin() {
         post_form_request(
             "/login",
             &[("email", "a@example.com"), ("password", "password123")],
+            &[("cookie", &cookie)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Valid token but no Origin and no Sec-Fetch-Site is rejected (strict).
+    let (status, _, _) = send(
+        &env.app,
+        post_form_request_without_origin(
+            "/login",
+            &[
+                ("email", "a@example.com"),
+                ("password", "password123"),
+                ("csrf", &csrf),
+            ],
             &[("cookie", &cookie)],
         ),
     )
@@ -1594,13 +1827,12 @@ async fn google_callback_requires_the_browser_binding_cookie() {
         eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
         return;
     };
-    let (status, headers, _) = send(
-        &env.app,
-        get_request("/auth/google/start", &[]),
-    )
-    .await;
+    let (status, headers, _) = send(&env.app, get_request("/auth/google/start", &[])).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    let location = headers.get(header::LOCATION).and_then(|v| v.to_str().ok()).unwrap();
+    let location = headers
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
     let state = query_param(location, "state").unwrap();
     *env.mock.google_nonce.lock().unwrap() = query_param(location, "nonce");
     let oidc_cookie = cookie_pair(&headers, "zyl_oidc");
@@ -1614,7 +1846,12 @@ async fn google_callback_requires_the_browser_binding_cookie() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
     let sessions: (i64,) = sqlx::query_as("SELECT COUNT(*)::BIGINT FROM browser_sessions")
         .fetch_one(&env.pool)
         .await
@@ -1630,7 +1867,12 @@ async fn google_callback_requires_the_browser_binding_cookie() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
     cookie_pair(&headers, "zyl_session");
 }
 
@@ -1659,7 +1901,7 @@ async fn password_reset_revokes_api_keys_oauth_tokens_and_old_reset_links() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let old_token = token_from_mail(&env.mailer.last_to(email).expect("reset mail 1").body);
+    let old_token = wait_for_mail_token(&env, email, 1).await;
 
     // Second request invalidates the first link and issues a new one.
     let (status, _, _) = send(
@@ -1668,8 +1910,33 @@ async fn password_reset_revokes_api_keys_oauth_tokens_and_old_reset_links() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let token = token_from_mail(&env.mailer.last_to(email).expect("reset mail 2").body);
+    let token = wait_for_mail_token(&env, email, 2).await;
     assert_ne!(old_token, token);
+
+    // Bogus reset token is rejected before any password hashing.
+    let (status, headers, body) =
+        send(&env.app, get_request("/reset-password?token=bogus", &[])).await;
+    assert_eq!(status, StatusCode::OK);
+    let bogus_cookie = cookie_pair(&headers, "zyl_csrf");
+    let bogus_html = String::from_utf8_lossy(&body);
+    let bogus_csrf = between(&bogus_html, "name=\"csrf\" value=\"", "\"")
+        .expect("bogus reset csrf")
+        .to_string();
+    let (status, _, _) = send(
+        &env.app,
+        post_form_request(
+            "/reset-password",
+            &[
+                ("token", "bogus"),
+                ("password", "bogus-password-123"),
+                ("confirm", "bogus-password-123"),
+                ("csrf", &bogus_csrf),
+            ],
+            &[("cookie", &bogus_cookie)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let (status, headers, body) = send(
         &env.app,
@@ -1696,7 +1963,12 @@ async fn password_reset_revokes_api_keys_oauth_tokens_and_old_reset_links() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
 
     // Old browser/OAuth credentials are dead.
     let (status, _, _) = send(
@@ -1726,10 +1998,7 @@ async fn password_reset_revokes_api_keys_oauth_tokens_and_old_reset_links() {
     // Inference API keys are revoked by the password reset.
     let (status, _, _) = send(
         &env.app,
-        get_request(
-            "/v1/models",
-            &[("authorization", &bearer(&api_key))],
-        ),
+        get_request("/v1/models", &[("authorization", &bearer(&api_key))]),
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -1817,7 +2086,14 @@ async fn webhook_reprocesses_an_event_left_unprocessed_after_a_crash() {
             "id": "cs_test_1",
             "payment_status": "paid",
             "payment_intent": "pi_recovered_1",
-            "metadata": { "purchase_id": purchase_id }
+            "currency": "usd",
+            "amount_subtotal": 1000,
+            "amount_total": 1000,
+            "metadata": {
+                "purchase_id": purchase_id,
+                "user_id": session.user_id.to_string(),
+                "pack_id": "credits-10"
+            }
         }}
     });
     let payload = serde_json::to_vec(&event).unwrap();
@@ -1835,14 +2111,13 @@ async fn webhook_reprocesses_an_event_left_unprocessed_after_a_crash() {
         .unwrap();
     let (status, _, body) = send(&env.app, request).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["outcome"], "credited");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["outcome"],
+        "credited"
+    );
 
-    let (_, overview) = path_parameter_get(
-        &env.app,
-        "/v1/account/overview",
-        &session.access_token,
-    )
-    .await;
+    let (_, overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
     assert_eq!(overview["credits"]["balanceMicros"], 10_000_000);
     let (status_value,): (String,) =
         sqlx::query_as("SELECT status FROM stripe_events WHERE event_id = 'evt_recovered_1'")
@@ -1866,8 +2141,43 @@ async fn security_headers_and_static_stylesheet_are_present() {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     assert!(csp.contains("default-src 'none'"), "{csp}");
+    assert!(
+        csp.contains("form-action 'self' http://localhost:3000 http://127.0.0.1:* http://localhost:* http://[::1]:*"),
+        "{csp}"
+    );
+    for directive in [
+        "script-src 'none'",
+        "object-src 'none'",
+        "connect-src 'none'",
+    ] {
+        assert!(csp.contains(directive), "{directive} ausente: {csp}");
+    }
     assert_eq!(
-        headers.get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        headers
+            .get("cross-origin-opener-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("same-origin")
+    );
+    assert_eq!(
+        headers
+            .get("cross-origin-resource-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("same-origin")
+    );
+    assert_eq!(
+        headers
+            .get("x-permitted-cross-domain-policies")
+            .and_then(|v| v.to_str().ok()),
+        Some("none")
+    );
+    assert_eq!(
+        headers.get("x-robots-tag").and_then(|v| v.to_str().ok()),
+        Some("noindex, nofollow")
+    );
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
         Some("nosniff")
     );
     assert_eq!(
@@ -1887,8 +2197,36 @@ async fn security_headers_and_static_stylesheet_are_present() {
     assert!(html.contains("/assets/web.css"));
     assert!(!html.contains("<style"));
 
-    let (status, headers, body) =
-        send(&env.app, get_request("/assets/web.css", &[])).await;
+    // Rate-limit buckets use the keyed blind-index HMAC, never plain SHA-256(key).
+    let allowed = zylara_api::rate_limit::check_shared(
+        &env.pool,
+        &env.state.config.crypto,
+        "hmac-key-check",
+        10,
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    assert!(allowed);
+    let expected_bucket = env
+        .state
+        .config
+        .crypto
+        .blind_index("rate-limit-v2", "hmac-key-check");
+    let (stored,): (String,) =
+        sqlx::query_as("SELECT bucket_key FROM rate_limit_buckets WHERE bucket_key = $1")
+            .bind(&expected_bucket)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, expected_bucket);
+    assert_ne!(
+        stored,
+        zylara_api::auth::sha256_hex("hmac-key-check"),
+        "bucket key não pode ser SHA-256 sem chave"
+    );
+
+    let (status, headers, body) = send(&env.app, get_request("/assets/web.css", &[])).await;
     assert_eq!(status, StatusCode::OK);
     assert!(headers
         .get("content-type")
@@ -1896,6 +2234,17 @@ async fn security_headers_and_static_stylesheet_are_present() {
         .unwrap_or_default()
         .starts_with("text/css"));
     assert!(!body.is_empty());
+
+    let (status, headers, body) = send(&env.app, get_request("/assets/zylara-mark.svg", &[])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .starts_with("image/svg+xml"));
+    let svg = String::from_utf8_lossy(&body);
+    assert!(svg.contains("viewBox=\"-400 -400 6025 6025\""));
+    assert!(!svg.contains("style="));
 }
 
 #[tokio::test]
@@ -1909,7 +2258,9 @@ async fn query_string_api_key_is_not_accepted_for_google_routes() {
     let api_key = create_api_key(&env, &session.access_token).await;
     let request = Request::builder()
         .method(Method::POST)
-        .uri(format!("/v1beta/models/gemini-x:generateContent?key={api_key}"))
+        .uri(format!(
+            "/v1beta/models/gemini-x:generateContent?key={api_key}"
+        ))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from("{}"))
         .unwrap();
@@ -1962,7 +2313,14 @@ async fn concurrent_refund_events_do_not_over_reverse_credits() {
             "id": "cs_test_1",
             "payment_status": "paid",
             "payment_intent": "pi_race_1",
-            "metadata": { "purchase_id": purchase_id }
+            "currency": "usd",
+            "amount_subtotal": 1000,
+            "amount_total": 1000,
+            "metadata": {
+                "purchase_id": purchase_id,
+                "user_id": session.user_id.to_string(),
+                "pack_id": "credits-10"
+            }
         }}
     });
     let (status, _, body) = send(&env.app, signed_webhook_request(&paid)).await;
@@ -1993,12 +2351,8 @@ async fn concurrent_refund_events_do_not_over_reverse_credits() {
     assert_eq!(a.0, StatusCode::OK, "{}", String::from_utf8_lossy(&a.2));
     assert_eq!(b.0, StatusCode::OK, "{}", String::from_utf8_lossy(&b.2));
 
-    let (_, overview) = path_parameter_get(
-        &env.app,
-        "/v1/account/overview",
-        &session.access_token,
-    )
-    .await;
+    let (_, overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
     assert_eq!(
         overview["credits"]["balanceMicros"], 5_000_000,
         "total reversal must equal the 50% cumulative refund, not double-count"
@@ -2025,19 +2379,27 @@ async fn healthz_reports_complete_safe_health_and_request_id() {
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    assert!(content_type.starts_with("application/json"), "{content_type}");
+    assert!(
+        content_type.starts_with("application/json"),
+        "{content_type}"
+    );
     let request_id = headers
         .get("x-request-id")
         .and_then(|value| value.to_str().ok())
         .expect("x-request-id no healthz");
-    assert!(Uuid::parse_str(request_id).is_ok(), "request id inválido: {request_id}");
+    assert!(
+        Uuid::parse_str(request_id).is_ok(),
+        "request id inválido: {request_id}"
+    );
     assert!(headers
         .get(header::CACHE_CONTROL)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .contains("no-store"));
     assert_eq!(
-        headers.get("x-content-type-options").and_then(|value| value.to_str().ok()),
+        headers
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
         Some("nosniff")
     );
 
@@ -2059,8 +2421,18 @@ async fn healthz_reports_complete_safe_health_and_request_id() {
     assert_eq!(value["checks"]["inference"]["concurrencyLimit"], 64);
 
     let text = String::from_utf8_lossy(&body).to_ascii_lowercase();
-    for forbidden in ["database_url", "postgres://", "password", "secret", "error", "stripe"] {
-        assert!(!text.contains(forbidden), "health expôs `{forbidden}`: {text}");
+    for forbidden in [
+        "database_url",
+        "postgres://",
+        "password",
+        "secret",
+        "error",
+        "stripe",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "health expôs `{forbidden}`: {text}"
+        );
     }
 
     // After the sync, a fresh state (new cache) reports full health.
@@ -2100,8 +2472,19 @@ async fn healthz_returns_503_without_leaking_database_details() {
     assert_eq!(value["db"], "unavailable");
     assert_eq!(value["checks"]["database"]["status"], "unavailable");
     let text = String::from_utf8_lossy(&body).to_ascii_lowercase();
-    for forbidden in ["closed", "sql", "postgres", "database_url", "password", "secret", "error"] {
-        assert!(!text.contains(forbidden), "health expôs `{forbidden}`: {text}");
+    for forbidden in [
+        "closed",
+        "sql",
+        "postgres",
+        "database_url",
+        "password",
+        "secret",
+        "error",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "health expôs `{forbidden}`: {text}"
+        );
     }
 }
 
@@ -2156,8 +2539,14 @@ async fn active_logs_store_and_cleanup_respect_retention() {
         row.get::<Option<String>, _>("request_id").as_deref(),
         Some("req-test")
     );
-    assert_eq!(row.get::<Option<String>, _>("method").as_deref(), Some("GET"));
-    assert_eq!(row.get::<Option<String>, _>("path").as_deref(), Some("/v1/models"));
+    assert_eq!(
+        row.get::<Option<String>, _>("method").as_deref(),
+        Some("GET")
+    );
+    assert_eq!(
+        row.get::<Option<String>, _>("path").as_deref(),
+        Some("/v1/models")
+    );
     assert_eq!(row.get::<Option<i32>, _>("status"), Some(200));
     assert_eq!(row.get::<Option<i64>, _>("latency_ms"), Some(12));
     assert!(row.get::<Option<Uuid>, _>("user_id").is_some());
@@ -2166,8 +2555,8 @@ async fn active_logs_store_and_cleanup_respect_retention() {
 
 #[tokio::test]
 async fn request_middleware_persists_access_logs_with_actor_and_request_id() {
-    use std::sync::atomic::AtomicU64;
     use sqlx::Row;
+    use std::sync::atomic::AtomicU64;
     use tokio::sync::{mpsc, oneshot};
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::prelude::*;
@@ -2188,7 +2577,8 @@ async fn request_middleware_persists_access_logs_with_actor_and_request_id() {
         .expect("set pool");
 
     // 401 route: access log at WARN with stable error code.
-    let subscriber = tracing_subscriber::registry().with(DatabaseLogLayer::new(tx.clone(), dropped.clone()));
+    let subscriber =
+        tracing_subscriber::registry().with(DatabaseLogLayer::new(tx.clone(), dropped.clone()));
     let (status, headers, _) = send(&env.app, get_request("/v1/models", &[]))
         .with_subscriber(subscriber)
         .await;
@@ -2205,9 +2595,12 @@ async fn request_middleware_persists_access_logs_with_actor_and_request_id() {
     let api_key = create_api_key(&env, &session.access_token).await;
     let auth = bearer(&api_key);
     let subscriber = tracing_subscriber::registry().with(DatabaseLogLayer::new(tx, dropped));
-    let (status, headers, _) = send(&env.app, get_request("/v1/models", &[("authorization", &auth)]))
-        .with_subscriber(subscriber)
-        .await;
+    let (status, headers, _) = send(
+        &env.app,
+        get_request("/v1/models", &[("authorization", &auth)]),
+    )
+    .with_subscriber(subscriber)
+    .await;
     // Catálogo ainda não sincronizado neste banco de teste: o erro 503 é
     // registrado no access log com o ator autenticado e o código estável.
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -2239,9 +2632,18 @@ async fn request_middleware_persists_access_logs_with_actor_and_request_id() {
     .expect("select access log")
     .expect("access log 401 persistido");
     assert_eq!(row.get::<String, _>("level"), "warn");
-    assert_eq!(row.get::<Option<String>, _>("method").as_deref(), Some("GET"));
-    assert_eq!(row.get::<Option<String>, _>("path").as_deref(), Some("/v1/models"));
-    assert_eq!(row.get::<Option<String>, _>("route").as_deref(), Some("/v1/models"));
+    assert_eq!(
+        row.get::<Option<String>, _>("method").as_deref(),
+        Some("GET")
+    );
+    assert_eq!(
+        row.get::<Option<String>, _>("path").as_deref(),
+        Some("/v1/models")
+    );
+    assert_eq!(
+        row.get::<Option<String>, _>("route").as_deref(),
+        Some("/v1/models")
+    );
     assert_eq!(row.get::<Option<i32>, _>("status"), Some(401));
     assert_eq!(
         row.get::<Option<String>, _>("error_code").as_deref(),
@@ -2268,6 +2670,198 @@ async fn request_middleware_persists_access_logs_with_actor_and_request_id() {
     );
     assert_eq!(row.get::<Option<Uuid>, _>("user_id"), Some(session.user_id));
     assert!(row.get::<Option<Uuid>, _>("api_key_id").is_some());
+}
+
+/// The site console consumes the JSON API with the browser session cookie:
+/// reads need only the cookie, writes need the allowed Origin + CSRF header,
+/// and logout revokes the session and clears cookies.
+#[tokio::test]
+async fn browser_session_account_access_cors_and_csrf_flow() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let session = bootstrap_user(&env, "console@example.com").await;
+    let origin = "http://localhost:3000";
+
+    // GET with only the cookie works (no Authorization header).
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/account/overview", &[("cookie", &session.cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let overview: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(overview["account"]["email"], "console@example.com");
+
+    // Mutations with the cookie require both the allowed Origin and CSRF header.
+    let write_headers = [
+        ("cookie", session.cookie.as_str()),
+        ("origin", origin),
+        ("x-zylara-csrf", "1"),
+    ];
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            "/v1/account/quota",
+            &json!({ "monthlyLimitMicros": 25_000_000, "lowBalanceThresholdMicros": 1_000_000 }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let quota: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(quota["quota"]["monthlyLimitMicros"], 25_000_000);
+
+    let (status, _, _) = send(
+        &env.app,
+        patch_json_request(
+            "/v1/account/quota",
+            &json!({ "monthlyLimitMicros": 1 }),
+            &[("cookie", &session.cookie), ("origin", origin)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "missing CSRF header");
+
+    let (status, _, _) = send(
+        &env.app,
+        patch_json_request(
+            "/v1/account/quota",
+            &json!({ "monthlyLimitMicros": 1 }),
+            &[
+                ("cookie", &session.cookie),
+                ("origin", "https://evil.test"),
+                ("x-zylara-csrf", "1"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "wrong Origin");
+
+    // API key creation with cookie + Origin + CSRF returns the secret once.
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/account/api-keys",
+            &json!({ "name": "Site console" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let created: Value = serde_json::from_slice(&body).unwrap();
+    assert!(created["secret"]
+        .as_str()
+        .unwrap_or_default()
+        .starts_with("zyl_sk_"));
+    let key_id = created["key"]["id"].as_str().unwrap().to_string();
+
+    let (status, _, _) = send(
+        &env.app,
+        delete_request(&format!("/v1/account/api-keys/{key_id}"), &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "revoke via site session");
+
+    // CORS preflight for the site origin allows credentials and the CSRF header.
+    let preflight = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/v1/account/overview")
+        .header("origin", origin)
+        .header("access-control-request-method", "GET")
+        .header(
+            "access-control-request-headers",
+            "x-zylara-csrf,content-type",
+        )
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, _) = send(&env.app, preflight).await;
+    assert!(status.is_success(), "preflight status {status}");
+    assert_eq!(
+        headers
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some(origin)
+    );
+    assert_eq!(
+        headers
+            .get("access-control-allow-credentials")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let allow_headers = headers
+        .get("access-control-allow-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    assert!(allow_headers.contains("x-zylara-csrf"), "{allow_headers}");
+    assert_eq!(
+        headers
+            .get("access-control-max-age")
+            .and_then(|v| v.to_str().ok()),
+        Some("600")
+    );
+
+    // Login page accepts the site URL as return_to (and escapes it as the form value).
+    let site_return = "http%3A%2F%2Flocalhost%3A3000%2Fbilling%3Fcheckout%3Dsuccess";
+    let (status, _, html) = send(
+        &env.app,
+        get_request(&format!("/login?return_to={site_return}"), &[]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let html = String::from_utf8_lossy(&html);
+    assert!(
+        html.contains(
+            "name=\"return_to\" value=\"http://localhost:3000/billing?checkout=success\""
+        ),
+        "site return_to not rendered: {html}"
+    );
+    let (status, _, html) = send(
+        &env.app,
+        get_request("/login?return_to=https%3A%2F%2Fevil.test%2Fbilling", &[]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!String::from_utf8_lossy(&html).contains("evil.test"));
+
+    // Logout requires Origin + CSRF, revokes the session and clears cookies.
+    let (status, _, _) = send(
+        &env.app,
+        post_json_request(
+            "/v1/auth/logout",
+            &json!({}),
+            &[("cookie", &session.cookie), ("origin", origin)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "logout without CSRF");
+
+    let (status, headers, _) = send(
+        &env.app,
+        post_json_request("/v1/auth/logout", &json!({}), &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cookie_pair(&headers, "zyl_session").ends_with("zyl_session="));
+
+    let (status, _, _) = send(
+        &env.app,
+        get_request("/v1/account/overview", &[("cookie", &session.cookie)]),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "session revoked by logout"
+    );
 }
 
 #[allow(dead_code)]

@@ -132,10 +132,7 @@ pub fn record_inference(upstream: &str, model_id: &str) {
 }
 
 fn resolve_ip_hash(state: &AppState, request: &Request) -> Option<String> {
-    let peer = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()?
-        .0;
+    let peer = request.extensions().get::<ConnectInfo<SocketAddr>>()?.0;
     let ip = crate::client_ip::resolve_client_ip(
         request.headers(),
         peer,
@@ -150,7 +147,12 @@ fn resolve_user_agent_hash(state: &AppState, headers: &HeaderMap) -> Option<Stri
         return None;
     }
     let truncated: String = raw.chars().take(512).collect();
-    Some(state.config.crypto.blind_index("active-log-user-agent", &truncated))
+    Some(
+        state
+            .config
+            .crypto
+            .blind_index("active-log-user-agent", &truncated),
+    )
 }
 
 fn emit_access(level: AccessLevel, status: u16, latency_ms: i64, response_bytes: i64) {
@@ -242,7 +244,8 @@ pub async fn request_middleware(
         );
     }
 
-    let rate_limited = path == "/healthz" && !crate::health::allow_probe(&state, ip_hash.as_deref());
+    let rate_limited =
+        path == "/healthz" && !crate::health::allow_probe(&state, ip_hash.as_deref());
     let mut response = if rate_limited {
         crate::health::rate_limited_response()
     } else {

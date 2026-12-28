@@ -8,10 +8,14 @@ use std::time::{Duration, Instant};
 
 use sqlx::PgPool;
 
-/// Shared fixed-window limiter. The key is hashed before storage so raw IPs and
-/// e-mail addresses are never persisted in `rate_limit_buckets`.
+use crate::crypto::Crypto;
+
+/// Shared fixed-window limiter. The key is keyed-HMACed with the blind-index
+/// key before storage, so raw IPs/e-mails and simple SHA-256 rainbow lookups
+/// cannot recover the original identifier from `rate_limit_buckets`.
 pub async fn check_shared(
     pool: &PgPool,
+    crypto: &Crypto,
     key: &str,
     limit: u32,
     window: Duration,
@@ -19,7 +23,7 @@ pub async fn check_shared(
     if limit == 0 {
         return Ok(true);
     }
-    let bucket = crate::auth::sha256_hex(key);
+    let bucket = crypto.blind_index("rate-limit-v2", key);
     let window_secs = i64::try_from(window.as_secs()).unwrap_or(60).max(1);
     let count: i32 = sqlx::query_scalar(
         "INSERT INTO rate_limit_buckets (bucket_key, window_started, count, expires_at)

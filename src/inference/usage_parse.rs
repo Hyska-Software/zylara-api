@@ -43,10 +43,7 @@ impl Protocol {
 }
 
 fn u64_at(value: &Value, pointer: &str) -> u64 {
-    value
-        .pointer(pointer)
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
+    value.pointer(pointer).and_then(Value::as_u64).unwrap_or(0)
 }
 
 fn normalize_openai_chat_usage(usage: &Value) -> TokenUsage {
@@ -107,13 +104,19 @@ fn normalize_google_usage(metadata: &Value) -> TokenUsage {
 /// Normalizes the full JSON response of a non-streaming request.
 pub fn usage_from_json_body(protocol: Protocol, body: &Value) -> Option<TokenUsage> {
     match protocol {
-        Protocol::OpenAiChat => body.get("usage").filter(|u| u.is_object()).map(normalize_openai_chat_usage),
+        Protocol::OpenAiChat => body
+            .get("usage")
+            .filter(|u| u.is_object())
+            .map(normalize_openai_chat_usage),
         Protocol::OpenAiResponses => body
             .pointer("/response/usage")
             .or_else(|| body.get("usage"))
             .filter(|u| u.is_object())
             .map(normalize_openai_responses_usage),
-        Protocol::Anthropic => body.get("usage").filter(|u| u.is_object()).map(normalize_anthropic_usage),
+        Protocol::Anthropic => body
+            .get("usage")
+            .filter(|u| u.is_object())
+            .map(normalize_anthropic_usage),
         Protocol::Google => body
             .get("usageMetadata")
             .filter(|u| u.is_object())
@@ -368,7 +371,8 @@ mod tests {
             "completion_tokens": 200,
             "prompt_tokens_details": { "cached_tokens": 400 }
         });
-        let parsed = usage_from_json_body(Protocol::OpenAiChat, &json!({ "usage": usage })).unwrap();
+        let parsed =
+            usage_from_json_body(Protocol::OpenAiChat, &json!({ "usage": usage })).unwrap();
         assert_eq!(
             parsed,
             TokenUsage {
@@ -384,7 +388,10 @@ mod tests {
             &json!({ "usage": { "prompt_tokens": 100, "completion_tokens": 10, "prompt_cache_hit_tokens": 80 } }),
         )
         .unwrap();
-        assert_eq!((parsed.input, parsed.cache_read, parsed.output), (20, 80, 10));
+        assert_eq!(
+            (parsed.input, parsed.cache_read, parsed.output),
+            (20, 80, 10)
+        );
     }
 
     #[test]
@@ -468,7 +475,10 @@ mod tests {
 
         let chat = json!({ "max_completion_tokens": 300 });
         assert_eq!(requested_max_output(Protocol::OpenAiChat, &chat), Some(300));
-        assert_eq!(requested_max_output(Protocol::OpenAiChat, &json!({ "max_tokens": 100 })), Some(100));
+        assert_eq!(
+            requested_max_output(Protocol::OpenAiChat, &json!({ "max_tokens": 100 })),
+            Some(100)
+        );
         assert_eq!(requested_max_output(Protocol::OpenAiChat, &json!({})), None);
     }
 

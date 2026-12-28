@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::auth::require_account;
+use crate::auth::require_account_read;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
@@ -212,7 +212,7 @@ pub async fn list_usage(
     headers: HeaderMap,
     Query(query): Query<UsageQuery>,
 ) -> ApiResult<Json<Value>> {
-    let auth = require_account(&state, &headers, "usage:read").await?;
+    let auth = require_account_read(&state, &headers, "usage:read").await?;
     let filters = parse_filters(&query)?;
     let cursor = query
         .cursor
@@ -297,7 +297,7 @@ pub async fn usage_summary(
     headers: HeaderMap,
     Query(query): Query<UsageQuery>,
 ) -> ApiResult<Json<Value>> {
-    let auth = require_account(&state, &headers, "usage:read").await?;
+    let auth = require_account_read(&state, &headers, "usage:read").await?;
     let filters = parse_filters(&query)?;
 
     let totals_sql = format!(

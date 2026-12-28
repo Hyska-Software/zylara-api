@@ -15,8 +15,9 @@ pub const MAX_PASSWORD_LEN: usize = 256;
 pub fn dummy_hash() -> &'static str {
     static DUMMY: OnceLock<String> = OnceLock::new();
     DUMMY.get_or_init(|| {
-        hash_password("zylara-api-dummy-password-not-a-real-credential")
-            .unwrap_or_else(|_| "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHR2YWx1ZQ$ZmFrZWhhc2hmb3J0ZXN0aW5n".to_string())
+        hash_password("zylara-api-dummy-password-not-a-real-credential").unwrap_or_else(|_| {
+            "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHR2YWx1ZQ$ZmFrZWhhc2hmb3J0ZXN0aW5n".to_string()
+        })
     })
 }
 

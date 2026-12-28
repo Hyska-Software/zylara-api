@@ -64,16 +64,18 @@ pub async fn open_hold(
         .await
         .map_err(|error| HoldError::Database(error.to_string()))?;
 
-    let _ = sqlx::query("INSERT INTO wallets (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await;
+    let _ =
+        sqlx::query("INSERT INTO wallets (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await;
 
-    let wallet_row = sqlx::query("SELECT balance_micro_usd FROM wallets WHERE user_id = $1 FOR UPDATE")
-        .bind(user_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|error| HoldError::Database(error.to_string()))?;
+    let wallet_row =
+        sqlx::query("SELECT balance_micro_usd FROM wallets WHERE user_id = $1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| HoldError::Database(error.to_string()))?;
     let balance: i64 = wallet_row
         .try_get("balance_micro_usd")
         .map_err(|error| HoldError::Database(error.to_string()))?;
@@ -95,13 +97,12 @@ pub async fn open_hold(
         });
     }
 
-    let limit: Option<(Option<i64>,)> = sqlx::query_as(
-        "SELECT monthly_limit_micro_usd FROM account_limits WHERE user_id = $1",
-    )
-    .bind(user_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|error| HoldError::Database(error.to_string()))?;
+    let limit: Option<(Option<i64>,)> =
+        sqlx::query_as("SELECT monthly_limit_micro_usd FROM account_limits WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| HoldError::Database(error.to_string()))?;
     let period = current_month_period(Utc::now());
     if let Some((Some(limit),)) = limit {
         let spent: (i64,) = sqlx::query_as(
@@ -127,9 +128,7 @@ pub async fn open_hold(
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| HoldError::Database(error.to_string()))?;
-        let remaining = limit
-            .saturating_sub(spent.0)
-            .saturating_sub(monthly_held.0);
+        let remaining = limit.saturating_sub(spent.0).saturating_sub(monthly_held.0);
         if amount > remaining {
             let reset_at = period.next_reset();
             let _ = tx.rollback().await;
@@ -138,7 +137,8 @@ pub async fn open_hold(
     }
 
     let id = Uuid::new_v4();
-    let expires_at = Utc::now() + chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::minutes(35));
+    let expires_at = Utc::now()
+        + chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::minutes(35));
     sqlx::query(
         "INSERT INTO credit_holds (id, user_id, request_id, amount_micro_usd, status, expires_at)
          VALUES ($1, $2, $3, $4, 'held', $5)",
@@ -198,23 +198,22 @@ pub async fn settle_hold(
 ) -> anyhow::Result<Settlement> {
     let cost = input.cost_micro_usd.max(0);
     let mut tx = pool.begin().await?;
-    let hold_row = sqlx::query(
-        "SELECT user_id, status FROM credit_holds WHERE id = $1 FOR UPDATE",
-    )
-    .bind(hold_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| anyhow::anyhow!("hold {hold_id} não encontrado"))?;
+    let hold_row = sqlx::query("SELECT user_id, status FROM credit_holds WHERE id = $1 FOR UPDATE")
+        .bind(hold_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("hold {hold_id} não encontrado"))?;
     let hold_user: Uuid = hold_row.try_get("user_id")?;
     let hold_status: String = hold_row.try_get("status")?;
     if hold_user != user_id {
         anyhow::bail!("hold {hold_id} não pertence ao usuário");
     }
     if hold_status != "held" {
-        let wallet: (i64,) = sqlx::query_as("SELECT balance_micro_usd FROM wallets WHERE user_id = $1")
-            .bind(user_id)
-            .fetch_one(&mut *tx)
-            .await?;
+        let wallet: (i64,) =
+            sqlx::query_as("SELECT balance_micro_usd FROM wallets WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&mut *tx)
+                .await?;
         tx.commit().await?;
         return Ok(Settlement {
             balance_after_micro_usd: wallet.0,
@@ -233,12 +232,10 @@ pub async fn settle_hold(
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(
-        "UPDATE credit_holds SET status = 'captured', settled_at = now() WHERE id = $1",
-    )
-    .bind(hold_id)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("UPDATE credit_holds SET status = 'captured', settled_at = now() WHERE id = $1")
+        .bind(hold_id)
+        .execute(&mut *tx)
+        .await?;
 
     sqlx::query(
         "INSERT INTO usage_records

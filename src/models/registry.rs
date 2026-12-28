@@ -310,7 +310,9 @@ pub fn plan_request(
             available_micro_usd: spendable,
         });
     }
-    let mut desired = requested_max_output.unwrap_or(model_cap).clamp(min_out, model_cap);
+    let mut desired = requested_max_output
+        .unwrap_or(model_cap)
+        .clamp(min_out, model_cap);
     if desired < min_out {
         desired = min_out;
     }
@@ -321,9 +323,11 @@ pub fn plan_request(
         // remaining micro-USD budget into tokens with MICRO_PER_USD.
         ((i128::from((spendable - input_hold).max(0)) * i128::from(MICRO_PER_USD)
             / i128::from(output_rate))
-            .min(i64::MAX as i128)) as i64
+        .min(i64::MAX as i128)) as i64
     };
-    let mut cap = desired.min(affordable.min(i64::from(u32::MAX)) as u32).max(min_out);
+    let mut cap = desired
+        .min(affordable.min(i64::from(u32::MAX)) as u32)
+        .max(min_out);
     if i64::from(cap) > affordable {
         return Err(PlanError::InsufficientCredits {
             required_micro_usd: required_min,
@@ -479,7 +483,9 @@ impl ModelRegistry {
     }
 
     pub fn get(&self, public_id: &str) -> Option<&ModelRow> {
-        self.index.get(public_id).and_then(|idx| self.models.get(*idx))
+        self.index
+            .get(public_id)
+            .and_then(|idx| self.models.get(*idx))
     }
 
     pub fn models(&self) -> &[ModelRow] {

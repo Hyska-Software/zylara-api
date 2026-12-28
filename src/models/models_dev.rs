@@ -106,8 +106,8 @@ pub async fn fetch_models_dev(http: &reqwest::Client, url: &str) -> Result<Model
             truncate(&text, 200)
         );
     }
-    let document: Value = serde_json::from_str(&text)
-        .with_context(|| format!("{url} não retornou JSON válido"))?;
+    let document: Value =
+        serde_json::from_str(&text).with_context(|| format!("{url} não retornou JSON válido"))?;
     parse_models_dev_document(&document, url)
 }
 
@@ -354,7 +354,9 @@ mod tests {
         assert!(catalog.model("anthropic", "kimi-k3").is_none());
         assert_eq!(catalog.provider("missing"), None);
 
-        let unpriced = catalog.model("openai", "gpt-unpriced").expect("gpt-unpriced");
+        let unpriced = catalog
+            .model("openai", "gpt-unpriced")
+            .expect("gpt-unpriced");
         assert!(unpriced.cost.is_none());
         assert_eq!(unpriced.name.as_deref(), Some("Sem preço"));
     }
@@ -396,6 +398,8 @@ mod tests {
     fn rejects_documents_without_providers_or_models() {
         assert!(parse_models_dev_document(&json!([]), "memory").is_err());
         assert!(parse_models_dev_document(&json!({}), "memory").is_err());
-        assert!(parse_models_dev_document(&json!({ "openai": { "models": {} } }), "memory").is_err());
+        assert!(
+            parse_models_dev_document(&json!({ "openai": { "models": {} } }), "memory").is_err()
+        );
     }
 }

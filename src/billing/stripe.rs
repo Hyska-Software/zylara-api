@@ -82,17 +82,12 @@ impl StripeClient {
     pub fn new(config: &Config) -> Option<Self> {
         let secret_key = config.stripe_secret_key.clone()?;
         Some(Self {
-            http: reqwest::Client::builder()
+            http: crate::state::tls_client_builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .timeout(std::time::Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .unwrap_or_else(|_| {
-                    reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .build()
-                        .unwrap_or_else(|_| reqwest::Client::new())
-                }),
+                .expect("cliente TLS do Stripe inválido"),
             api_base: config.stripe_api_url.trim_end_matches('/').to_string(),
             secret_key,
         })
@@ -197,7 +192,10 @@ impl StripeClient {
         ];
         for (key, value) in metadata {
             form.push((format!("metadata[{key}]"), value.into()));
-            form.push((format!("payment_intent_data[metadata][{key}]"), value.into()));
+            form.push((
+                format!("payment_intent_data[metadata][{key}]"),
+                value.into(),
+            ));
         }
         let value = self
             .post_form(
@@ -228,12 +226,11 @@ impl StripeClient {
             ("customer".to_string(), customer_id.to_string()),
             ("return_url".to_string(), return_url.to_string()),
         ];
+        // One idempotency key per portal request: timestamp seconds would make
+        // two requests in the same second reuse the same hosted session.
+        let idempotency = format!("portal:{customer_id}:{}", uuid::Uuid::new_v4());
         let value = self
-            .post_form(
-                "/v1/billing_portal/sessions",
-                &form,
-                Some(&format!("portal:{customer_id}:{}", now_unix())),
-            )
+            .post_form("/v1/billing_portal/sessions", &form, Some(&idempotency))
             .await?;
         value
             .get("url")

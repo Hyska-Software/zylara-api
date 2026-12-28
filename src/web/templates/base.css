@@ -1,19 +1,674 @@
-:root { color-scheme: light dark; --accent:#5e34fb; --bg:#f6f5fb; --surface:#ffffff; --text:#16131f; --muted:#66607a; --border:#e3e0ee; --danger:#b42318; }
-@media (prefers-color-scheme: dark) { :root { --bg:#0f0d17; --surface:#191624; --text:#f3f1fa; --muted:#a8a2bb; --border:#2c2740; --danger:#ff8a80; } }
-* { box-sizing: border-box; }
-body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--text); font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; padding:24px; }
-.card { width:100%; max-width:420px; background:var(--surface); border:1px solid var(--border); border-radius:20px; padding:28px; box-shadow:0 18px 50px rgba(15,13,23,.08); }
-.brand { display:flex; align-items:center; gap:10px; margin-bottom:18px; font-weight:700; letter-spacing:-.02em; }
-.dot { width:14px; height:14px; border-radius:5px; background:var(--accent); }
-h1 { font-size:22px; margin:0 0 6px; letter-spacing:-.02em; }
-p { color:var(--muted); font-size:14px; line-height:1.5; margin:0 0 16px; }
-label { display:block; font-size:13px; font-weight:600; margin:12px 0 6px; }
-input[type=text], input[type=email], input[type=password] { width:100%; padding:11px 12px; border-radius:10px; border:1px solid var(--border); background:transparent; color:var(--text); font-size:14px; }
-button, .button { display:inline-flex; width:100%; justify-content:center; align-items:center; margin-top:16px; padding:11px 14px; border-radius:10px; border:0; background:var(--accent); color:#fff; font-weight:600; font-size:14px; cursor:pointer; text-decoration:none; }
-.button.secondary, button.secondary { background:transparent; color:var(--text); border:1px solid var(--border); }
-.notice { padding:10px 12px; border-radius:10px; background:rgba(94,52,251,.1); font-size:13px; margin-bottom:12px; }
-.error { padding:10px 12px; border-radius:10px; background:rgba(180,35,24,.1); color:var(--danger); font-size:13px; margin-bottom:12px; }
-.links { display:flex; flex-direction:column; gap:8px; margin-top:16px; font-size:13px; }
-a { color:var(--accent); text-decoration:none; }
-ul { padding-left:18px; color:var(--muted); font-size:13px; line-height:1.7; margin:8px 0 0; }
-.muted { color:var(--muted); font-size:12px; }
+/* Páginas de conta e acesso do ZylaraAI.
+ *
+ * Tokens e receitas do design system do LuminaSite (DESIGN.md §3): tema
+ * escuro fixo, canvas plano, card com hairline inset e glint de acento,
+ * campos tonais de 40px, botões arredondados e alertas soft. Nada de hex
+ * solto nos componentes: tudo deriva dos tokens abaixo com var()/color-mix.
+ */
+
+:root {
+  color-scheme: dark;
+
+  --background: #17171a;
+  --surface: #101012;
+  --surface-raised: #1e1e22;
+  --surface-hover: #242429;
+  --surface-active: #2b2b31;
+
+  --foreground: #ececf1;
+  --foreground-muted: #a1a1ab;
+  --foreground-subtle: #6f6f7a;
+
+  --border: #28282e;
+  --border-strong: #3a3a43;
+
+  --accent: #8b7bff;
+  --accent-hover: #9b8dff;
+  --accent-foreground: #121016;
+  --accent-soft: #221d3a;
+
+  --success: #4ade80;
+  --success-soft: #10231a;
+  --warning: #fbbf24;
+  --warning-soft: #2a2110;
+  --danger: #f87171;
+  --danger-soft: #2b1313;
+
+  /* Tinta semântica sobre superfícies *-soft: mistura com o foreground para
+   * manter contraste AA no tema escuro. */
+  --accent-ink: color-mix(in oklab, var(--accent) 70%, var(--foreground));
+  --success-ink: color-mix(in oklab, var(--success) 65%, var(--foreground));
+  --warning-ink: color-mix(in oklab, var(--warning) 72%, var(--foreground));
+  --danger-ink: color-mix(in oklab, var(--danger) 68%, var(--foreground));
+
+  --shadow-tint: 0 0 0;
+  --focus-ring: color-mix(in oklab, var(--accent) 80%, transparent);
+  --elevation-soft:
+    0 1px 2px rgb(var(--shadow-tint) / 0.4),
+    0 8px 24px -12px rgb(var(--shadow-tint) / 0.6);
+
+  --radius-xl: 0.75rem;
+  --radius-2xl: 1rem;
+
+  --font-sans:
+    'Inter', 'Segoe UI', system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'Cascadia Code', Consolas, monospace;
+
+  --tracking-tight: -0.011em;
+  --ease-out-soft: cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  background-color: var(--background);
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  min-height: 100svh;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  font-size: 0.90625rem;
+  line-height: 1.7;
+  font-feature-settings: 'cv11', 'ss01';
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+h1 {
+  margin: 0;
+  color: var(--foreground);
+  font-size: 1.5rem;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: var(--tracking-tight);
+  text-wrap: balance;
+}
+
+p {
+  margin: 0;
+  text-wrap: pretty;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+  transition: color 150ms var(--ease-out-soft);
+}
+
+a:hover {
+  color: var(--accent-hover);
+}
+
+img,
+svg {
+  display: block;
+}
+
+/* ---------------------------------------------------------------------------
+ * Shell: coluna única centralizada sobre o canvas plano (sem glows/blobs).
+ * ------------------------------------------------------------------------- */
+
+.shell {
+  width: 100%;
+  max-width: 28rem;
+  margin: auto;
+  padding: 28px 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-inline: 2px;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: var(--radius-xl);
+  color: var(--foreground);
+  transition: opacity 150ms var(--ease-out-soft);
+}
+
+.brand:hover {
+  color: var(--foreground);
+  opacity: 0.8;
+}
+
+.brand-mark {
+  width: 28px;
+  height: 28px;
+  flex: none;
+}
+
+.brand-word {
+  font-size: 1.0625rem;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: var(--tracking-tight);
+}
+
+.brand-tag {
+  display: inline-flex;
+  height: 26px;
+  align-items: center;
+  padding: 0 10px;
+  border-radius: 999px;
+  background-color: color-mix(in oklab, var(--surface-raised) 82%, var(--surface-hover));
+  box-shadow:
+    inset 0 1px 0 0 color-mix(in oklab, var(--foreground) 6%, transparent),
+    inset 0 0 0 1px var(--border);
+  color: var(--foreground-muted);
+  font-size: 0.6875rem;
+  line-height: 1rem;
+  font-weight: 500;
+}
+
+.auth-main {
+  display: flex;
+  flex-direction: column;
+}
+
+.auth-card {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  padding: 28px;
+  border-radius: var(--radius-2xl);
+  background-color: var(--surface-raised);
+  background-image: linear-gradient(
+    180deg,
+    color-mix(in oklab, var(--surface-raised) 90%, var(--surface-hover)) 0%,
+    color-mix(in oklab, var(--surface-raised) 94%, var(--surface)) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 0 color-mix(in oklab, var(--foreground) 7%, transparent),
+    inset 0 0 0 1px var(--border),
+    var(--elevation-soft);
+}
+
+.auth-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: 18%;
+  left: 18%;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in oklab, var(--accent) 55%, transparent),
+    transparent
+  );
+}
+
+.foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  color: var(--foreground-muted);
+  font-size: 0.6875rem;
+  line-height: 1rem;
+}
+
+.foot-sep {
+  color: var(--border-strong);
+}
+
+/* ---------------------------------------------------------------------------
+ * Tipografia do card.
+ * ------------------------------------------------------------------------- */
+
+.eyebrow {
+  margin: 0 0 10px;
+  color: var(--foreground-muted);
+  font-size: 0.75rem;
+  line-height: 1.1rem;
+  font-weight: 500;
+}
+
+.lede {
+  margin: 8px 0 20px;
+  color: var(--foreground-muted);
+  font-size: 0.8125rem;
+  line-height: 1.55;
+}
+
+.auth-card > .lede:last-child {
+  margin-bottom: 0;
+}
+
+.fine-print {
+  margin: 16px 0 0;
+  color: var(--foreground-muted);
+  font-size: 0.75rem;
+  line-height: 1.55;
+}
+
+.muted {
+  color: var(--foreground-muted);
+}
+
+.account-email {
+  color: var(--foreground);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+/* ---------------------------------------------------------------------------
+ * Alertas e tiles de status (superfícies *-soft + hairline tonal).
+ * ------------------------------------------------------------------------- */
+
+.alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border-radius: var(--radius-2xl);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+
+.auth-card > .alert:last-child {
+  margin-bottom: 0;
+}
+
+.alert-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin-top: 2px;
+}
+
+.alert-error {
+  background-color: var(--danger-soft);
+  color: var(--danger-ink);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--danger) 30%, transparent);
+}
+
+.alert-success {
+  background-color: var(--success-soft);
+  color: var(--success-ink);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--success) 25%, transparent);
+}
+
+.alert-info {
+  background-color: var(--accent-soft);
+  color: var(--accent-ink);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--accent) 25%, transparent);
+}
+
+.alert-neutral {
+  background-color: color-mix(in oklab, var(--surface) 68%, var(--background));
+  color: var(--foreground-muted);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--border) 88%, transparent);
+}
+
+.status-tile {
+  display: inline-flex;
+  width: 2.25rem;
+  height: 2.25rem;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 14px;
+  border-radius: var(--radius-xl);
+  background-color: color-mix(in oklab, var(--surface-hover) 72%, transparent);
+  box-shadow:
+    inset 0 1px 0 0 color-mix(in oklab, var(--foreground) 7%, transparent),
+    inset 0 0 0 1px var(--border);
+  color: var(--foreground-muted);
+}
+
+.status-tile svg {
+  width: 18px;
+  height: 18px;
+}
+
+.status-tile.is-accent {
+  background-color: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--accent) 25%, transparent);
+  color: var(--accent-ink);
+}
+
+.status-tile.is-success {
+  background-color: var(--success-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--success) 25%, transparent);
+  color: var(--success-ink);
+}
+
+/* ---------------------------------------------------------------------------
+ * Formulários: campos de 40px com fill tonal, hairline no hover e acento no
+ * foco (mesma receita de `.ui-input` do site).
+ * ------------------------------------------------------------------------- */
+
+form {
+  margin: 0;
+}
+
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.field-label {
+  color: var(--foreground-muted);
+  font-size: 0.75rem;
+  line-height: 1.1rem;
+  font-weight: 500;
+}
+
+.field-hint {
+  color: var(--foreground-subtle);
+  font-size: 0.6875rem;
+  line-height: 1rem;
+}
+
+.input {
+  display: block;
+  width: 100%;
+  height: 2.5rem;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-xl);
+  appearance: none;
+  background-color: var(--surface-hover);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 0.90625rem;
+  line-height: 1.2;
+  box-shadow: inset 0 0 0 1px transparent;
+  transition:
+    background-color 150ms var(--ease-out-soft),
+    box-shadow 150ms var(--ease-out-soft);
+}
+
+.input::placeholder {
+  color: var(--foreground-subtle);
+  opacity: 1;
+}
+
+.input:hover {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.input:focus {
+  outline: none;
+  background-color: color-mix(in oklab, var(--surface-hover) 80%, var(--surface-raised));
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--accent) 65%, transparent);
+}
+
+.input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.input:-webkit-autofill,
+.input:-webkit-autofill:hover,
+.input:-webkit-autofill:focus {
+  -webkit-text-fill-color: var(--foreground);
+  caret-color: var(--foreground);
+  box-shadow:
+    0 0 0 1000px var(--surface-hover) inset,
+    inset 0 0 0 1px var(--border);
+  transition: background-color 9999s ease-out 0s;
+}
+
+/* ---------------------------------------------------------------------------
+ * Botões — mesmas variantes de `.ui-btn-primary` / `.ui-btn-capsule` do site.
+ * ------------------------------------------------------------------------- */
+
+.btn {
+  display: inline-flex;
+  width: 100%;
+  min-height: 2.5rem;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: var(--radius-2xl);
+  font: inherit;
+  font-size: 0.8125rem;
+  line-height: 1.35rem;
+  font-weight: 500;
+  text-align: center;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color 150ms var(--ease-out-soft),
+    background-position 450ms var(--ease-out-soft),
+    box-shadow 160ms var(--ease-out-soft),
+    color 150ms var(--ease-out-soft),
+    transform 150ms var(--ease-out-soft);
+}
+
+.btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.btn:disabled,
+.btn[aria-disabled='true'] {
+  pointer-events: none;
+  opacity: 0.5;
+  box-shadow: none;
+}
+
+.btn-primary {
+  background-image: linear-gradient(135deg, var(--accent) 0%, var(--accent-hover) 100%);
+  background-position: 0% 50%;
+  background-size: 160% 160%;
+  color: var(--accent-foreground);
+  box-shadow:
+    inset 0 1px 0 0 color-mix(in oklab, var(--accent-foreground) 28%, transparent),
+    inset 0 0 0 1px color-mix(in oklab, var(--accent-hover) 80%, transparent),
+    0 8px 22px -10px color-mix(in oklab, var(--accent) 70%, transparent);
+}
+
+.btn-primary:hover:not(:disabled):not([aria-disabled='true']) {
+  background-position: 100% 50%;
+  color: var(--accent-foreground);
+  transform: translateY(-1px);
+}
+
+.btn-primary:active:not(:disabled):not([aria-disabled='true']) {
+  transform: translateY(0) scale(0.98);
+}
+
+.btn-secondary {
+  background-color: color-mix(in oklab, var(--surface-hover) 72%, transparent);
+  color: var(--foreground-muted);
+  box-shadow:
+    inset 0 1px 0 0 color-mix(in oklab, var(--foreground) 7%, transparent),
+    inset 0 0 0 1px var(--border);
+}
+
+.btn-secondary:hover:not(:disabled):not([aria-disabled='true']) {
+  background-color: var(--accent-soft);
+  color: var(--accent-ink);
+  box-shadow:
+    inset 0 1px 0 0 color-mix(in oklab, var(--foreground) 7%, transparent),
+    inset 0 0 0 1px color-mix(in oklab, var(--accent) 30%, transparent);
+}
+
+.btn-secondary:active:not(:disabled):not([aria-disabled='true']) {
+  transform: scale(0.98);
+}
+
+/* ---------------------------------------------------------------------------
+ * Separador, links secundários e lista de permissões do consentimento.
+ * ------------------------------------------------------------------------- */
+
+.divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 18px 0;
+  color: var(--foreground-subtle);
+  font-size: 0.75rem;
+  line-height: 1.1rem;
+}
+
+.divider::before,
+.divider::after {
+  content: '';
+  height: 1px;
+  flex: 1;
+  background-color: var(--border);
+}
+
+.auth-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 12px;
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  font-size: 0.8125rem;
+  line-height: 1.35rem;
+}
+
+.auth-link {
+  border-radius: 6px;
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.auth-link:hover {
+  color: var(--accent-hover);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.link-sep {
+  color: var(--foreground-subtle);
+}
+
+.scope-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 18px;
+  padding: 0;
+  list-style: none;
+}
+
+.scope-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-xl);
+  background-color: color-mix(in oklab, var(--surface-hover) 72%, transparent);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.scope-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--accent);
+}
+
+.scope-code {
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.1rem;
+  overflow-wrap: anywhere;
+}
+
+/* ---------------------------------------------------------------------------
+ * Ajustes de tela pequena e movimento reduzido.
+ * ------------------------------------------------------------------------- */
+
+@media (max-width: 480px) {
+  .shell {
+    padding: 20px 16px 20px;
+    gap: 1rem;
+  }
+
+  .auth-card {
+    padding: 22px 18px;
+  }
+
+  h1 {
+    font-size: 1.375rem;
+  }
+
+  .auth-links {
+    gap: 4px 10px;
+  }
+
+  /* 16px evita o zoom automático do iOS ao focar um campo. */
+  .input {
+    font-size: 1rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .btn-primary:hover,
+  .btn-primary:active,
+  .btn-secondary:active {
+    transform: none !important;
+  }
+
+  .btn-primary:hover {
+    background-position: 0% 50% !important;
+  }
+}

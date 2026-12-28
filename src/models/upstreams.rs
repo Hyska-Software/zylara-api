@@ -136,7 +136,8 @@ fn f64_value(value: &Value) -> Option<f64> {
 }
 
 fn f64_field(object: &Map<String, Value>, keys: &[&str]) -> Option<f64> {
-    keys.iter().find_map(|key| object.get(*key).and_then(f64_value))
+    keys.iter()
+        .find_map(|key| object.get(*key).and_then(f64_value))
 }
 
 fn u32_field(object: &Map<String, Value>, keys: &[&str]) -> Option<u32> {
@@ -155,7 +156,8 @@ fn parse_tier(value: &Value) -> Option<PriceTier> {
         .get("tier")
         .or_else(|| object.get("threshold"))
         .and_then(Value::as_object);
-    let size = rule.and_then(|rule| u64_field(rule, &["size", "threshold", "tokens"]))
+    let size = rule
+        .and_then(|rule| u64_field(rule, &["size", "threshold", "tokens"]))
         .or_else(|| u64_field(object, &["size", "threshold", "threshold_tokens"]))?;
     let kind = rule
         .and_then(|rule| rule.get("type").and_then(Value::as_str))
@@ -184,15 +186,31 @@ pub fn parse_cost_value(value: &Value) -> Option<CostInfo> {
         .or_else(|| object.get("pricing"))
         .and_then(Value::as_object);
     let source = nested.unwrap_or(object);
-    let input = f64_field(source, &["input", "input_per_mtok", "inputPerMtok", "prompt"])?;
-    let output = f64_field(source, &["output", "output_per_mtok", "outputPerMtok", "completion"])?;
+    let input = f64_field(
+        source,
+        &["input", "input_per_mtok", "inputPerMtok", "prompt"],
+    )?;
+    let output = f64_field(
+        source,
+        &["output", "output_per_mtok", "outputPerMtok", "completion"],
+    )?;
     let cache_read = f64_field(
         source,
-        &["cache_read", "cache_read_per_mtok", "cacheRead", "cached_input"],
+        &[
+            "cache_read",
+            "cache_read_per_mtok",
+            "cacheRead",
+            "cached_input",
+        ],
     );
     let cache_write = f64_field(
         source,
-        &["cache_write", "cache_write_per_mtok", "cacheWrite", "cache_creation"],
+        &[
+            "cache_write",
+            "cache_write_per_mtok",
+            "cacheWrite",
+            "cache_creation",
+        ],
     );
     let tiers = source
         .get("tiers")
@@ -244,7 +262,12 @@ fn family_for(upstream: &str, id: &str) -> String {
     let lower = id.to_ascii_lowercase();
     if lower.contains("claude") {
         "claude".into()
-    } else if lower.contains("gpt") || lower.starts_with("o1") || lower.starts_with("o3") || lower.starts_with("o4") || lower.starts_with("chatgpt") {
+    } else if lower.contains("gpt")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.starts_with("chatgpt")
+    {
         "gpt".into()
     } else if lower.contains("gemini") {
         "gemini".into()
@@ -330,8 +353,22 @@ fn modalities_for(family: &str) -> (bool, Value) {
 fn is_chat_model(upstream: &str, id: &str) -> bool {
     let lower = id.to_ascii_lowercase();
     let excluded = [
-        "embed", "whisper", "tts", "dall-e", "moderation", "audio", "realtime", "transcribe",
-        "image", "sora", "rerank", "search", "babbage", "davinci", "guard", "computer-use",
+        "embed",
+        "whisper",
+        "tts",
+        "dall-e",
+        "moderation",
+        "audio",
+        "realtime",
+        "transcribe",
+        "image",
+        "sora",
+        "rerank",
+        "search",
+        "babbage",
+        "davinci",
+        "guard",
+        "computer-use",
     ];
     if excluded.iter().any(|word| lower.contains(word)) {
         return false;
@@ -364,7 +401,9 @@ fn parse_openai_like(upstream: &str, document: &Value) -> Vec<Candidate> {
         .cloned()
         .unwrap_or_default();
     for item in items {
-        let Some(object) = item.as_object() else { continue };
+        let Some(object) = item.as_object() else {
+            continue;
+        };
         let Some(id) = object
             .get("id")
             .and_then(Value::as_str)
@@ -407,11 +446,21 @@ fn parse_openai_like(upstream: &str, document: &Value) -> Vec<Candidate> {
             display_name: display,
             context_window: u32_field(
                 object,
-                &["context_window", "contextWindow", "context_length", "max_input_tokens"],
+                &[
+                    "context_window",
+                    "contextWindow",
+                    "context_length",
+                    "max_input_tokens",
+                ],
             ),
             max_output: u32_field(
                 object,
-                &["max_output_tokens", "maxOutputTokens", "max_tokens", "output_token_limit"],
+                &[
+                    "max_output_tokens",
+                    "maxOutputTokens",
+                    "max_tokens",
+                    "output_token_limit",
+                ],
             ),
             reasoning: Some(reasoning),
             reasoning_options: object
@@ -453,7 +502,9 @@ fn parse_anthropic(document: &Value) -> Vec<Candidate> {
         .cloned()
         .unwrap_or_default();
     for item in items {
-        let Some(object) = item.as_object() else { continue };
+        let Some(object) = item.as_object() else {
+            continue;
+        };
         let Some(id) = object
             .get("id")
             .and_then(Value::as_str)
@@ -487,7 +538,10 @@ fn parse_anthropic(document: &Value) -> Vec<Candidate> {
         let order = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
         efforts.sort_by_key(|value| {
             (
-                order.iter().position(|known| known == value).unwrap_or(order.len()),
+                order
+                    .iter()
+                    .position(|known| known == value)
+                    .unwrap_or(order.len()),
                 value.clone(),
             )
         });
@@ -549,7 +603,9 @@ fn parse_google(document: &Value) -> Vec<Candidate> {
         .cloned()
         .unwrap_or_default();
     for item in items {
-        let Some(object) = item.as_object() else { continue };
+        let Some(object) = item.as_object() else {
+            continue;
+        };
         let raw_name = object
             .get("name")
             .and_then(Value::as_str)

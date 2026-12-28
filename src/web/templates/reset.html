@@ -1,14 +1,31 @@
 {% extends "web/templates/base.html" %}
+{% block title %}Definir nova senha — ZylaraAI{% endblock %}
 {% block content %}
-<h1>Definir nova senha</h1>
-{% if error != "" %}<div class="error" role="alert">{{ error }}</div>{% endif %}
-<form method="post" action="/reset-password">
+<h1 id="auth-title">Definir nova senha</h1>
+<p class="lede">Escolha uma nova senha para sua conta. As sessões ativas e chaves de API serão revogadas por segurança.</p>
+{% if error != "" %}
+<div class="alert alert-error" role="alert">
+  <svg class="alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><path d="M12 16.5h.01"/></svg>
+  <span>{{ error }}</span>
+</div>
+{% endif %}
+<form method="post" action="/reset-password" class="form-stack">
   <input type="hidden" name="token" value="{{ token }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <label for="password">Nova senha (mínimo 8 caracteres)</label>
-  <input id="password" name="password" type="password" autocomplete="new-password" minlength="8" required>
-  <label for="confirm">Confirme a nova senha</label>
-  <input id="confirm" name="confirm" type="password" autocomplete="new-password" minlength="8" required>
-  <button type="submit">Salvar nova senha</button>
+  <div class="field">
+    <div class="field-head">
+      <label class="field-label" for="password">Nova senha</label>
+      <span class="field-hint" id="password-hint">Mínimo de 8 caracteres</span>
+    </div>
+    <input class="input" id="password" name="password" type="password" autocomplete="new-password" minlength="8" required aria-describedby="password-hint">
+  </div>
+  <div class="field">
+    <label class="field-label" for="confirm">Confirme a nova senha</label>
+    <input class="input" id="confirm" name="confirm" type="password" autocomplete="new-password" minlength="8" required>
+  </div>
+  <button class="btn btn-primary" type="submit">Salvar nova senha</button>
 </form>
+<div class="auth-links">
+  <a class="auth-link" href="/login">Voltar ao login</a>
+</div>
 {% endblock %}

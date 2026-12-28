@@ -17,7 +17,9 @@ async fn main() -> anyhow::Result<()> {
     let pool = connect_db(&config.database_url)
         .await
         .context("conectando ao PostgreSQL")?;
-    run_migrations(&pool).await.context("aplicando migrations")?;
+    run_migrations(&pool)
+        .await
+        .context("aplicando migrations")?;
     let crypto = &config.crypto;
 
     let mut users_updated = 0u64;

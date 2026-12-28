@@ -4,13 +4,35 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>ZylaraAI</title>
-  <link rel="stylesheet" href="/assets/web.css">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#17171a">
+  <meta name="robots" content="noindex, nofollow">
+  <title>{% block title %}ZylaraAI{% endblock %}</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/zylara-mark.svg">
+  <link rel="stylesheet" href="/assets/web.css?v=2">
 </head>
 <body>
-  <main class="card">
-    <div class="brand"><span class="dot"></span> ZylaraAI</div>
-    {% block content %}{% endblock %}
-  </main>
+  <div class="shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Zylara">
+        <img class="brand-mark" src="/assets/zylara-mark.svg" width="28" height="28" alt="">
+        <span class="brand-word">Zylara</span>
+      </a>
+      <span class="brand-tag">ZylaraAI</span>
+    </header>
+
+    <main class="auth-main" id="main">
+      <section class="auth-card" aria-labelledby="auth-title">
+        <p class="eyebrow">{% block eyebrow %}Conta ZylaraAI{% endblock %}</p>
+        {% block content %}{% endblock %}
+      </section>
+    </main>
+
+    <footer class="foot">
+      <span>ZylaraAI</span>
+      <span class="foot-sep" aria-hidden="true">·</span>
+      <span>Conta e acesso</span>
+    </footer>
+  </div>
 </body>
 </html>

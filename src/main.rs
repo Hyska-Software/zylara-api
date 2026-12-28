@@ -45,9 +45,12 @@ async fn main() -> anyhow::Result<()> {
 
     // One-shot CLI mode: `zylara-api --sync-models-only` exits after syncing.
     if std::env::args().any(|arg| arg == "--sync-models-only") {
-        let reports =
-            zylara_api::models::sync::sync_all(&pool, &zylara_api::state::default_http_client(), &config)
-                .await;
+        let reports = zylara_api::models::sync::sync_all(
+            &pool,
+            &zylara_api::state::default_http_client(),
+            &config,
+        )
+        .await;
         for report in &reports {
             println!(
                 "{}: ok={} models_seen={} priced={} upserted={} error={:?}",

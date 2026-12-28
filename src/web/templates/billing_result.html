@@ -1,10 +1,27 @@
 {% extends "web/templates/base.html" %}
+{% block title %}{{ title }} — ZylaraAI{% endblock %}
+{% block eyebrow %}Cobrança{% endblock %}
 {% block content %}
-<h1>{{ title }}</h1>
-<p>{{ message }}</p>
 {% if success %}
-<p class="muted">Os créditos entram na sua conta assim que o Stripe confirmar o pagamento. Volte ao aplicativo Zylara e atualize o saldo na aba ZylaraAI.</p>
+<div class="status-tile is-success" aria-hidden="true">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 12.5 4.2 4.2L18.5 7.5"/></svg>
+</div>
 {% else %}
-<p class="muted">Você pode fechar esta página e tentar novamente pelo aplicativo Zylara.</p>
+<div class="status-tile" aria-hidden="true">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6"/><path d="m15 9-6 6"/></svg>
+</div>
+{% endif %}
+<h1 id="auth-title">{{ title }}</h1>
+<p class="lede">{{ message }}</p>
+{% if success %}
+<div class="alert alert-info">
+  <svg class="alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7.5h.01"/></svg>
+  <span>Os créditos entram na sua conta assim que o Stripe confirmar o pagamento. Volte ao aplicativo Zylara e atualize o saldo na aba ZylaraAI.</span>
+</div>
+{% else %}
+<div class="alert alert-neutral">
+  <svg class="alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7.5h.01"/></svg>
+  <span>Você pode fechar esta página e tentar novamente pelo aplicativo Zylara.</span>
+</div>
 {% endif %}
 {% endblock %}

@@ -1,0 +1,86 @@
+# Deploy de produção — `api.zylara.dev`
+
+Stack do `docker-compose.prod.yml`:
+
+- **caddy** (`caddy:2.11-alpine`): termina TLS 1.3 com `X25519MLKEM768`, emite/renova
+  o certificado e faz proxy para `api:8080` (logs sem query strings sensíveis).
+- **api** (`zylara-api`, target `runtime` do Dockerfile): `APP_ENV=production`,
+  migrations aplicadas no boot, healthcheck em `/healthz`.
+- **db** (`postgres:17-alpine`): Postgres com TLS obrigatório (CA própria gerada por
+  `make-pg-certs.sh`; o container da API valida `sslmode=verify-full` com essa CA).
+
+## Pré-requisitos (uma vez)
+
+1. **DNS**: registro `A` com nome `api` apontando para o IPv4 da VPS no provedor do
+   domínio (`zylara.dev`). Confirmar com `dig +short api.zylara.dev` (ou
+   `Resolve-DnsName api.zylara.dev`) antes de subir o Caddy.
+2. **Firewall**: liberar TCP `80` e `443` (e `443/udp` para HTTP/3) no painel da VPS
+   e no `ufw`, mantendo `22` para SSH.
+3. **Docker** com o plugin `docker compose` na VPS.
+
+## Provisionamento
+
+```bash
+# 1. Copiar o código para /opt/zylara-api (sem target/ e sem .env local)
+sudo mkdir -p /opt/zylara-api
+
+# 2. Certificados do Postgres (CA + server com SAN DNS:db)
+sudo bash /opt/zylara-api/deploy/production/make-pg-certs.sh
+
+# 3. .env de produção (nunca commitar)
+cd /opt/zylara-api
+sudo cp .env.production.example .env
+sudo chmod 600 .env
+# gerar e preencher POSTGRES_PASSWORD, DATA_ENCRYPTION_KEYS, BLIND_INDEX_KEY
+# e as integrações (SMTP, Google, Stripe, upstreams)
+
+# 4. Subir (primeiro build compila o binário release)
+sudo docker compose -f docker-compose.prod.yml up -d --build
+```
+
+## Verificação
+
+```bash
+curl -fsS https://api.zylara.dev/healthz          # status healthy, environment=production
+docker compose -f docker-compose.prod.yml ps      # 3 serviços healthy
+
+# TLS pós-quântico (esperado: Protocol TLSv1.3 / Server Temp Key X25519MLKEM768)
+openssl s_client -connect api.zylara.dev:443 -tls1_3 -groups X25519MLKEM768 \
+  -servername api.zylara.dev </dev/null 2>/dev/null | grep -E 'Protocol|Server Temp Key'
+```
+
+## Backup
+
+```bash
+sudo install -m 755 deploy/production/backup.sh /usr/local/bin/zylara-backup
+# cron (root): 17 3 * * * /usr/local/bin/zylara-backup >> /var/log/zylara-backup.log 2>&1
+```
+
+Restauração: `docker compose -f docker-compose.prod.yml exec -T db pg_restore -U zylara -d zylara --clean --if-exists < arquivo.dump`.
+
+## Integrações (SMTP, Google, Stripe, upstreams)
+
+Edite `/opt/zylara-api/.env` (`chmod 600`) e recrie a API com
+`docker compose -f docker-compose.prod.yml up -d`.
+
+- **Google OAuth**: passo a passo e links em [`GOOGLE-OAUTH.md`](GOOGLE-OAUTH.md).
+- **SMTP (Gmail)**: `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=587`,
+  `SMTP_SECURITY=starttls`, `SMTP_USERNAME=<conta>`,
+  `SMTP_PASSWORD=<senha de app>` (https://myaccount.google.com/apppasswords),
+  `EMAIL_FROM="ZylaraAI <conta@gmail.com>"`.
+- **Stripe (teste)**: `STRIPE_SECRET_KEY=sk_test_...` e
+  `STRIPE_WEBHOOK_SECRET=whsec_...` do endpoint
+  `https://api.zylara.dev/webhooks/stripe`.
+- **Upstreams**: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`,
+  `DEEPSEEK_API_KEY`, `MOONSHOT_API_KEY` (upstreams sem chave são ignorados).
+
+## Atualizações
+
+Sincronizar o código em `/opt/zylara-api` (sem `.env`, sem `deploy/production/certs`)
+e rodar:
+
+```bash
+sudo docker compose -f docker-compose.prod.yml up -d --build
+```
+
+As migrations em `migrations/` rodam automaticamente no boot da API.

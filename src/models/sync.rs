@@ -78,7 +78,11 @@ fn resolve_public_id(
     };
     let mut suffix = 2;
     while let Some(owner) = owners.get(&candidate) {
-        if owner == upstream && by_pair.get(&(upstream.to_string(), model_id.to_string())).is_some() {
+        if owner == upstream
+            && by_pair
+                .get(&(upstream.to_string(), model_id.to_string()))
+                .is_some()
+        {
             break;
         }
         candidate = format!("{upstream}-{model_id}-{suffix}");
@@ -169,7 +173,11 @@ async fn record_run(
 /// enriched with models.dev metadata (name, limits, reasoning, modalities).
 /// Models.dev prices are not written here — the price job does that. Models
 /// absent from the official list are disabled; failures preserve the snapshot.
-pub async fn sync_catalog(pool: &PgPool, http: &reqwest::Client, config: &Config) -> Vec<SyncReport> {
+pub async fn sync_catalog(
+    pool: &PgPool,
+    http: &reqwest::Client,
+    config: &Config,
+) -> Vec<SyncReport> {
     let has_keyed_upstream = config
         .upstreams
         .iter()
@@ -373,7 +381,11 @@ async fn persist_catalog(
 /// `upstream_models.raw`; models with neither keep their last stored price.
 /// Doesn't need upstream API keys. A models.dev failure records an error run and
 /// preserves the previous prices.
-pub async fn sync_prices(pool: &PgPool, http: &reqwest::Client, config: &Config) -> Vec<SyncReport> {
+pub async fn sync_prices(
+    pool: &PgPool,
+    http: &reqwest::Client,
+    config: &Config,
+) -> Vec<SyncReport> {
     let models_dev = load_models_dev(http, config).await;
     let mut reports = Vec::new();
     for upstream in &config.upstreams {
@@ -400,7 +412,10 @@ fn price_anomaly(old: &CostInfo, new: &CostInfo, max_factor: f64) -> bool {
     let pairs = [
         (old.input, new.input),
         (old.output, new.output),
-        (old.cache_read.unwrap_or(old.input), new.cache_read.unwrap_or(new.input)),
+        (
+            old.cache_read.unwrap_or(old.input),
+            new.cache_read.unwrap_or(new.input),
+        ),
         (
             old.cache_write.unwrap_or(old.input),
             new.cache_write.unwrap_or(new.input),
@@ -458,9 +473,8 @@ async fn sync_prices_one(
         return SyncReport::empty(&upstream.id);
     }
     let Some(catalog) = models_dev else {
-        let message = format!(
-            "models.dev indisponível ({models_dev_url}); preços anteriores preservados"
-        );
+        let message =
+            format!("models.dev indisponível ({models_dev_url}); preços anteriores preservados");
         record_run(
             pool,
             &upstream.id,
@@ -477,9 +491,8 @@ async fn sync_prices_one(
     };
     let provider = upstream.models_dev_provider();
     let Some(bucket) = catalog.provider(provider) else {
-        let message = format!(
-            "models.dev sem o provedor `{provider}`; preços anteriores preservados"
-        );
+        let message =
+            format!("models.dev sem o provedor `{provider}`; preços anteriores preservados");
         record_run(
             pool,
             &upstream.id,
@@ -501,7 +514,10 @@ async fn sync_prices_one(
     let outcome: anyhow::Result<()> = async {
         let mut tx = pool.begin().await?;
         for (public_id, upstream_model, raw) in &rows {
-            let resolved = match bucket.get(upstream_model).and_then(|model| model.cost.clone()) {
+            let resolved = match bucket
+                .get(upstream_model)
+                .and_then(|model| model.cost.clone())
+            {
                 Some(cost) => Some((cost, source_url.clone())),
                 None => inline_price_from_raw(raw).map(|cost| (cost, upstream.models_url.clone())),
             };
@@ -516,12 +532,11 @@ async fn sync_prices_one(
                 );
                 continue;
             }
-            let previous: Option<(Value,)> = sqlx::query_as(
-                "SELECT cost FROM model_prices WHERE public_id = $1",
-            )
-            .bind(public_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+            let previous: Option<(Value,)> =
+                sqlx::query_as("SELECT cost FROM model_prices WHERE public_id = $1")
+                    .bind(public_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
             if let Some((old_value,)) = previous {
                 if let Ok(old_cost) = serde_json::from_value::<CostInfo>(old_value) {
                     if price_anomaly(&old_cost, &cost, max_change_factor) {
@@ -863,31 +878,67 @@ mod tests {
     fn daily_schedules_default_to_7pm_catalog_and_8pm_prices_in_sao_paulo() {
         // 21:00 UTC = 18:00 em São Paulo → catálogo (19:00 locais) às 22:00 UTC.
         let catalog = SyncSchedule::new(19, chrono_tz::America::Sao_Paulo);
-        assert_eq!(catalog.next(utc(2026, 12, 23, 21, 0)), utc(2026, 12, 23, 22, 0));
-        assert_eq!(catalog.next(utc(2026, 12, 23, 22, 0)), utc(2026, 12, 24, 22, 0));
-        assert_eq!(catalog.previous(utc(2026, 12, 23, 22, 0)), utc(2026, 12, 23, 22, 0));
+        assert_eq!(
+            catalog.next(utc(2026, 12, 23, 21, 0)),
+            utc(2026, 12, 23, 22, 0)
+        );
+        assert_eq!(
+            catalog.next(utc(2026, 12, 23, 22, 0)),
+            utc(2026, 12, 24, 22, 0)
+        );
+        assert_eq!(
+            catalog.previous(utc(2026, 12, 23, 22, 0)),
+            utc(2026, 12, 23, 22, 0)
+        );
 
         // 22:00 UTC = 19:00 local → preços (20:00 locais) às 23:00 UTC.
         let prices = SyncSchedule::new(20, chrono_tz::America::Sao_Paulo);
-        assert_eq!(prices.next(utc(2026, 12, 23, 22, 0)), utc(2026, 12, 23, 23, 0));
-        assert_eq!(prices.next(utc(2026, 12, 23, 23, 0)), utc(2026, 12, 24, 23, 0));
-        assert_eq!(prices.previous(utc(2026, 12, 23, 23, 0)), utc(2026, 12, 23, 23, 0));
-        assert_eq!(prices.previous(utc(2026, 12, 24, 22, 59)), utc(2026, 12, 23, 23, 0));
+        assert_eq!(
+            prices.next(utc(2026, 12, 23, 22, 0)),
+            utc(2026, 12, 23, 23, 0)
+        );
+        assert_eq!(
+            prices.next(utc(2026, 12, 23, 23, 0)),
+            utc(2026, 12, 24, 23, 0)
+        );
+        assert_eq!(
+            prices.previous(utc(2026, 12, 23, 23, 0)),
+            utc(2026, 12, 23, 23, 0)
+        );
+        assert_eq!(
+            prices.previous(utc(2026, 12, 24, 22, 59)),
+            utc(2026, 12, 23, 23, 0)
+        );
     }
 
     #[test]
     fn daily_schedule_respects_utc_and_daylight_saving() {
         let utc_schedule = SyncSchedule::new(20, chrono_tz::UTC);
-        assert_eq!(utc_schedule.next(utc(2026, 12, 23, 19, 59)), utc(2026, 12, 23, 20, 0));
-        assert_eq!(utc_schedule.next(utc(2026, 12, 23, 20, 0)), utc(2026, 12, 24, 20, 0));
-        assert_eq!(utc_schedule.previous(utc(2026, 12, 23, 20, 0)), utc(2026, 12, 23, 20, 0));
-        assert_eq!(utc_schedule.previous(utc(2026, 12, 23, 19, 59)), utc(2026, 12, 22, 20, 0));
+        assert_eq!(
+            utc_schedule.next(utc(2026, 12, 23, 19, 59)),
+            utc(2026, 12, 23, 20, 0)
+        );
+        assert_eq!(
+            utc_schedule.next(utc(2026, 12, 23, 20, 0)),
+            utc(2026, 12, 24, 20, 0)
+        );
+        assert_eq!(
+            utc_schedule.previous(utc(2026, 12, 23, 20, 0)),
+            utc(2026, 12, 23, 20, 0)
+        );
+        assert_eq!(
+            utc_schedule.previous(utc(2026, 12, 23, 19, 59)),
+            utc(2026, 12, 22, 20, 0)
+        );
 
         // Nova York: 7/3 20:00 EST = 01:00 UTC (8/3); 8/3 20:00 EDT = 00:00 UTC (9/3).
         let new_york = SyncSchedule::new(20, chrono_tz::America::New_York);
         assert_eq!(new_york.next(utc(2026, 3, 7, 22, 0)), utc(2026, 3, 8, 1, 0));
         assert_eq!(new_york.next(utc(2026, 3, 8, 12, 0)), utc(2026, 3, 9, 0, 0));
-        assert_eq!(new_york.previous(utc(2026, 3, 8, 12, 0)), utc(2026, 3, 8, 1, 0));
+        assert_eq!(
+            new_york.previous(utc(2026, 3, 8, 12, 0)),
+            utc(2026, 3, 8, 1, 0)
+        );
     }
 
     #[test]

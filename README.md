@@ -8,7 +8,7 @@ Serviço Rust (Axum + SQLx/Postgres) que dá suporte ao provedor nativo **Zylara
 - catálogo de modelos sincronizado a partir das **APIs oficiais** dos provedores (OpenAI, Anthropic, Google, DeepSeek e Moonshot);
 - gateway de inferência que fala os protocolos nativos (`openai-chat`, `openai-responses`, `anthropic`, `google`) sem tradução, com tee de uso e liquidação por preço de tabela em dólar.
 
-O console completo do site (`zylara.dev`) fica para depois; a API já entrega todos os endpoints que ele vai consumir. O app desktop e a API compartilham o contrato descrito em [`docs/API.md`](docs/API.md).
+O console web (`/billing`, `/api-keys` e `/usage`) vive no LuminaSite e consome os mesmos endpoints JSON usando a sessão web do navegador (cookie `HttpOnly` + CORS com credenciais e header `x-zylara-csrf` nas mutações). O app desktop e a API compartilham o contrato descrito em [`docs/API.md`](docs/API.md).
 
 ## Desenvolvimento com Docker
 
@@ -23,15 +23,16 @@ docker compose up --build     # api + postgres 17 + mailpit
 
 As migrations em `migrations/` rodam automaticamente no boot. O compose monta o código em `/app` (`target` e registry em volumes), então `cargo` compila dentro do container sem exigir toolchain local.
 
-O app desktop em modo debug pode apontar para a API local:
+O app desktop em modo debug e o LuminaSite (`npm run dev` em `http://localhost:3000`) podem apontar para a API local:
 
 ```powershell
+# no LuminaSite: ZYLARA_API_URL=http://localhost:8080 no .env.local
 $env:ZYLARA_API_BASE_URL = 'http://localhost:8080'
-$env:ZYLARA_WEB_BASE_URL = 'http://localhost:8080'
+$env:ZYLARA_WEB_BASE_URL = 'http://localhost:3000'
 pnpm app:dev
 ```
 
-(Em builds release essas variáveis são ignoradas; valem `https://api.zylara.dev` e `https://zylara.dev`.)
+O compose já define `PUBLIC_WEB_URL=http://localhost:3000` para CORS, `return_to` do login e retorno do Stripe. Use `localhost` nos dois lados (não misture `127.0.0.1` e `localhost`) para o cookie de sessão ser same-site. Em builds release as variáveis de debug são ignoradas; valem `https://api.zylara.dev` e `https://zylara.dev`.
 
 ### Login com Google
 
@@ -92,8 +93,11 @@ Ver `.env.example`. Segredos nunca devem ser commitados. Em produção, sirva o 
 
 ### Segurança e criptografia em produção
 
-- `APP_ENV=production` ativa validação fail-closed: `PUBLIC_*`, upstreams, Google, Stripe, models.dev e redirect URLs precisam ser `https`; SMTP precisa ser `starttls`/`tls`; `DATABASE_URL` precisa de `sslmode=verify-full` e não pode usar credenciais de desenvolvimento.
-- `DATA_ENCRYPTION_KEYS`: keyring `key_id:base64url(32 bytes)` separado por vírgula (ex.: `v1:...`); `DATA_ENCRYPTION_ACTIVE_KEY_ID` escolhe a chave ativa; `BLIND_INDEX_KEY`: 32 bytes em base64url para os índices cegos HMAC. Sem essas variáveis o boot em produção falha. Use um gerenciador de segredos/KMS; nunca as coloque no banco.
+- `APP_ENV=production` ativa validação fail-closed: `PUBLIC_API_URL`/`PUBLIC_WEB_URL` precisam ser origens canônicas `https` (sem path/query/userinfo), `GOOGLE_REDIRECT_URL` precisa ser `${PUBLIC_API_URL}/auth/google/callback`, URLs de Stripe/upstreams/models.dev precisam ser `https` sem credenciais embutidas; SMTP precisa ser `starttls`/`tls`; `DATABASE_URL` precisa de exatamente um `sslmode=verify-full` e não pode usar credenciais de desenvolvimento; keyring de desenvolvimento e rate limits zerados são recusados.
+- `DATA_ENCRYPTION_KEYS`: keyring `key_id:base64url(32 bytes)` separado por vírgula (ex.: `v1:...`); `DATA_ENCRYPTION_ACTIVE_KEY_ID` é obrigatório em produção e escolhe a chave ativa; `BLIND_INDEX_KEY`: 32 bytes em base64url para os índices cegos HMAC. Sem essas variáveis o boot em produção falha. Use um gerenciador de segredos/KMS; nunca as coloque no banco.
+- **Sessão/páginas:** sob HTTPS só valem cookies `__Host-zyl_session`/`__Host-zyl_csrf`/`__Host-zyl_oidc` (fallback legado só em dev HTTP); POSTs de formulário exigem `Origin` igual à API ou `Sec-Fetch-Site: same-origin|none`; logout exige `x-zylara-csrf: 1` e envia `Clear-Site-Data`. CSP sem scripts e com `form-action` restrito; respostas HTML com `no-store`, COOP/CORP e `X-Robots-Tag`.
+- **Rate limits:** `LOGIN_RPM` (30/5 min), `INFERENCE_RPM` (120/min), `OAUTH_RPM` (60/min em `/oauth/token` e `/oauth/revoke`) e `MUTATION_RPM` (60/5 min por usuário em API keys, cota, checkout e portal); buckets usam HMAC keyed, nunca SHA-256 puro de IP.
+- **TLS pós-quântico:** clientes HTTP em Rust usam rustls com provider `aws_lc_rs` e `prefer-post-quantum`, oferecendo `X25519MLKEM768` com fallback híbrido (ver [`docs/TLS-PQ.md`](docs/TLS-PQ.md)). O terminador TLS de borda precisa oferecer o grupo híbrido; o binário da API não termina TLS.
 - `TRUSTED_PROXY_CIDRS`: CIDRs dos proxies reversos confiáveis (ex.: `10.0.0.0/8`). `X-Forwarded-For`/`X-Real-IP` só são aceitos quando o peer TCP está nessas redes; caso contrário o IP do socket é usado.
 - `PRICE_MAX_CHANGE_FACTOR` (padrão `5.0`): variação máxima aceita no job de preços antes de preservar o último preço e registrar erro; útil contra um feed comprometido.
 - `NON_STREAMING_TIMEOUT_SECS` (padrão `120`) e `INFERENCE_CONCURRENCY` (padrão `64`) limitam respostas não-stream e concorrência de inferência.

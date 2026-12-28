@@ -107,11 +107,31 @@ pub fn clear_csrf_cookie(config_public_url: &str) -> String {
     )
 }
 
-/// Reads the CSRF double-submit cookie. Accepts the legacy name while cookies
-/// are rolling over from previous deployments.
+/// Legacy (non-`__Host-`) cookie names are only a dev/HTTP fallback. Under
+/// HTTPS they must be ignored so a sibling subdomain cannot toss a cookie and
+/// bypass the `__Host-` prefix guarantees.
+pub fn accepts_legacy_cookie_fallback(config_public_url: &str) -> bool {
+    !is_https_public_url(config_public_url)
+}
+
+/// Reads the CSRF double-submit cookie. Accepts the legacy name only outside
+/// HTTPS; in production the `__Host-zyl_csrf` cookie is the only source.
 pub fn csrf_cookie_from_headers(config_public_url: &str, headers: &HeaderMap) -> Option<String> {
-    cookie_from_headers(headers, csrf_cookie_name(config_public_url))
-        .or_else(|| cookie_from_headers(headers, CSRF_COOKIE))
+    cookie_from_headers(headers, csrf_cookie_name(config_public_url)).or_else(|| {
+        accepts_legacy_cookie_fallback(config_public_url)
+            .then(|| cookie_from_headers(headers, CSRF_COOKIE))
+            .flatten()
+    })
+}
+
+/// Expires legacy cookie names during logout so old deployments do not keep a
+/// stale credential around after the `__Host-` rollout.
+pub fn legacy_session_cookie_expired() -> String {
+    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+}
+
+pub fn legacy_csrf_cookie_expired() -> String {
+    format!("{CSRF_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
 }
 
 /// Constant-time double-submit validation: hidden form field must equal the
@@ -144,7 +164,8 @@ pub fn verify_csrf(session_token: &str, provided: &str) -> bool {
 }
 
 pub fn set_cookie_header(headers: &mut HeaderMap, cookie: String) -> Result<()> {
-    let value = HeaderValue::from_str(&cookie).map_err(|error| anyhow::anyhow!("cookie: {error}"))?;
+    let value =
+        HeaderValue::from_str(&cookie).map_err(|error| anyhow::anyhow!("cookie: {error}"))?;
     headers.append(SET_COOKIE, value);
     Ok(())
 }
@@ -179,11 +200,14 @@ pub async fn resolve_browser_session(
     state: &AppState,
     headers: &HeaderMap,
 ) -> ApiResult<Option<(Uuid, String)>> {
-    let Some(token) = cookie_from_headers(
-        headers,
-        session_cookie_name(&state.config.public_api_url),
-    )
-    .or_else(|| cookie_from_headers(headers, SESSION_COOKIE))
+    let Some(token) =
+        cookie_from_headers(headers, session_cookie_name(&state.config.public_api_url)).or_else(
+            || {
+                accepts_legacy_cookie_fallback(&state.config.public_api_url)
+                    .then(|| cookie_from_headers(headers, SESSION_COOKIE))
+                    .flatten()
+            },
+        )
     else {
         return Ok(None);
     };
@@ -207,10 +231,11 @@ pub async fn resolve_browser_session(
     .await
     .map_err(|error| ApiError::internal(format!("db: {error}")))?;
     if let Some((user_id,)) = row {
-        let _ = sqlx::query("UPDATE browser_sessions SET last_seen_at = now() WHERE token_hash = $1")
-            .bind(&hash)
-            .execute(&state.pool)
-            .await;
+        let _ =
+            sqlx::query("UPDATE browser_sessions SET last_seen_at = now() WHERE token_hash = $1")
+                .bind(&hash)
+                .execute(&state.pool)
+                .await;
         Ok(Some((user_id, token)))
     } else {
         Ok(None)
@@ -229,4 +254,53 @@ pub async fn revoke_browser_session(state: &AppState, cookie_token: &str) -> Res
 
 pub fn random_or_err(prefix: &str, bytes: usize) -> ApiResult<String> {
     random_token(prefix, bytes).map_err(|error| ApiError::internal(format!("token: {error}")))
+}
+
+#[cfg(test)]
+mod cookie_security_tests {
+    use super::*;
+
+    #[test]
+    fn https_uses_host_cookies_and_ignores_legacy_names() {
+        let https = "https://api.zylara.dev";
+        assert_eq!(session_cookie_name(https), HOST_SESSION_COOKIE);
+        assert_eq!(csrf_cookie_name(https), HOST_CSRF_COOKIE);
+        assert!(!accepts_legacy_cookie_fallback(https));
+
+        let mut legacy = HeaderMap::new();
+        legacy.insert(
+            COOKIE,
+            HeaderValue::from_static("zyl_csrf=legacy; zyl_session=zyl_bs_old"),
+        );
+        assert_eq!(csrf_cookie_from_headers(https, &legacy), None);
+
+        let mut host = HeaderMap::new();
+        host.insert(
+            COOKIE,
+            HeaderValue::from_static("__Host-zyl_csrf=fresh; zyl_csrf=legacy"),
+        );
+        assert_eq!(
+            csrf_cookie_from_headers(https, &host).as_deref(),
+            Some("fresh")
+        );
+
+        let cookie = session_cookie(https, "zyl_bs_token");
+        assert!(cookie.starts_with("__Host-zyl_session=zyl_bs_token;"));
+        assert!(cookie.contains("; Secure"));
+        assert!(!cookie.contains("Domain="));
+    }
+
+    #[test]
+    fn http_dev_keeps_legacy_fallback_for_localhost() {
+        let http = "http://localhost:8080";
+        assert_eq!(session_cookie_name(http), SESSION_COOKIE);
+        assert!(accepts_legacy_cookie_fallback(http));
+        let mut headers = HeaderMap::new();
+        headers.insert(COOKIE, HeaderValue::from_static("zyl_csrf=dev"));
+        assert_eq!(
+            csrf_cookie_from_headers(http, &headers).as_deref(),
+            Some("dev")
+        );
+        assert!(!session_cookie(http, "zyl_bs_token").contains("; Secure"));
+    }
 }

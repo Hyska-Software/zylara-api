@@ -25,6 +25,36 @@ rotação de chaves, resposta a incidentes e checklist de produção.
   conhecidos são redigidos/truncados antes de console e banco.
 - **Metadados**: uso guarda modelo, tokens, custo, latência e status; ledger
   guarda valores, referências e metadados operacionais sem IDs Stripe em claro.
+- **Sessão do console do site**: o cookie `HttpOnly`/`SameSite=Lax` só é aceito
+  nos endpoints de conta com CORS credenciado para as origens exatas de
+  `PUBLIC_WEB_URL`/`PUBLIC_API_URL`; toda mutação com cookie exige `Origin`
+  permitido **e** `x-zylara-csrf: 1`. Tokens Bearer do desktop não mudam.
+- **Sessão/páginas web**: sob HTTPS apenas `__Host-zyl_session`,
+  `__Host-zyl_csrf` e `__Host-zyl_oidc` são aceitos (fallback legado só em HTTP
+  de desenvolvimento); POSTs de formulário exigem `Origin` igual à API ou
+  `Sec-Fetch-Site: same-origin|none`; logout exige `x-zylara-csrf: 1`, expira
+  também os nomes legados e envia `Clear-Site-Data`. CSP sem scripts
+  (`default-src 'none'; script-src 'none'; ...`) e com `form-action 'self'
+  <origem do site> http://127.0.0.1:* http://localhost:* http://[::1]:*`; HTML
+  com `Cache-Control: no-store`, COOP/CORP `same-origin`, `X-Robots-Tag:
+  noindex, nofollow` e `X-Permitted-Cross-Domain-Policies: none`. Limites de
+  corpo: formulários/OAuth 64 KB, JSON de conta/billing 256 KB, webhook Stripe
+  2 MB e inferência 25 MB.
+- **Anti-abuso**: rate limits em Postgres com bucket derivado por HMAC keyed
+  (`rate-limit-v2`), nunca SHA-256 puro de IP; `LOGIN_RPM` em login/signup/
+  forgot/verify/reset/Google, `OAUTH_RPM` em `/oauth/token` e `/oauth/revoke`,
+  `MUTATION_RPM` por usuário em API keys, cota, checkout e portal, e
+  `INFERENCE_RPM` por API key. Reset valida o token antes do Argon2; recuperação
+  de senha envia SMTP fora do caminho da resposta. Respostas 429 trazem
+  `Retry-After`.
+- **Billing**: webhooks Stripe validam metadados, moeda e `amount_subtotal`
+  (fallback `amount_total`) contra a compra antes de creditar; divergências são
+  registradas como `rejected:*` e auditadas. Sessões do Billing Portal usam
+  idempotência única por requisição.
+- **Pós-quântico**: ver [`TLS-PQ.md`](TLS-PQ.md). AES-256-GCM, HMAC-SHA-256,
+  Argon2id e tokens aleatórios de 256 bits continuam adequados no cenário
+  pós-quântico; o ganho está no TLS 1.3 híbrido `X25519MLKEM768` dos clientes
+  Rust e no terminador de borda.
 
 O keyring aceita múltiplas chaves (`DATA_ENCRYPTION_KEYS`) e uma chave ativa
 (`DATA_ENCRYPTION_ACTIVE_KEY_ID`). Valores antigos continuam legíveis pelas
@@ -56,9 +86,13 @@ devem ser tratadas pelo operador com backup e trilha de auditoria.
 
 1. Backup verificado do Postgres (e teste de restauração).
 2. `APP_ENV=production`; URLs públicas/Google/Stripe/upstreams/models.dev em
-   HTTPS; `DATABASE_URL` com `sslmode=verify-full`; SMTP `starttls`/`tls`.
-3. `DATA_ENCRYPTION_KEYS`, `DATA_ENCRYPTION_ACTIVE_KEY_ID` e `BLIND_INDEX_KEY`
-   injetados por KMS/secret manager (nunca no banco ou no Git).
+   HTTPS; `DATABASE_URL` com `sslmode=verify-full`; SMTP `starttls`/`tls`;
+   `PUBLIC_WEB_URL` igual à origem canônica do LuminaSite (sem `www` divergente).
+3. `DATA_ENCRYPTION_KEYS`, `DATA_ENCRYPTION_ACTIVE_KEY_ID` (obrigatório em
+   produção) e `BLIND_INDEX_KEY` injetados por KMS/secret manager (nunca no
+   banco ou no Git); keyring de desenvolvimento é recusado no boot.
+   Configure também `LOGIN_RPM`, `INFERENCE_RPM`, `OAUTH_RPM` e `MUTATION_RPM`
+   maiores que zero.
 4. `TRUSTED_PROXY_CIDRS` apenas com os proxies reversos reais; proxy configurado
    para redigir query strings (`token`, `code`, `key`, `api_key`).
 5. Deploy: migrations `0004_security.sql` e `0005_api_key_expiry.sql` rodam no
@@ -73,6 +107,12 @@ devem ser tratadas pelo operador com backup e trilha de auditoria.
 9. `GET /healthz` é público por design: monitore status HTTP/`checks`, mantenha
    `HEALTH_RPM` (padrão 120/min por IP) e não coloque segredos em respostas;
    detalhes de falha ficam nos logs e em `active_logs` (retenção padrão 30 dias).
+10. Terminador TLS de borda com TLS 1.3 e grupo híbrido `X25519MLKEM768`
+    habilitado (ver [`TLS-PQ.md`](TLS-PQ.md)); valide com `openssl s_client
+    -tls1_3 -groups X25519MLKEM768` antes de abrir o tráfego.
+11. `PUBLIC_WEB_URL`/`PUBLIC_API_URL` devem ser origens canônicas (sem path,
+    query, fragmento ou userinfo) e `GOOGLE_REDIRECT_URL` exatamente
+    `${PUBLIC_API_URL}/auth/google/callback`.
 
 ## 4. Rotação de segredos
 

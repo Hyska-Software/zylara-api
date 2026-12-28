@@ -5,8 +5,8 @@
 //! rotate and reuse of an already-rotated token revokes the whole family.
 
 use askama::Template;
-use axum::extract::{OriginalUri, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, OriginalUri, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::Form;
 use chrono::{Duration, Utc};
@@ -23,6 +23,7 @@ use crate::auth::{
     constant_time_eq, scopes_string, sha256_hex, validate_desktop_scopes, ACCESS_TOKEN_TTL_SECS,
     AUTH_CODE_TTL_SECS, REFRESH_TOKEN_TTL_SECS,
 };
+use crate::client_ip::resolve_client_ip;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use crate::web::{ConsentTemplate, MessageTemplate};
@@ -63,7 +64,10 @@ pub fn is_loopback_redirect(uri: &str) -> bool {
     if url.password().is_some() || url.path() != "/auth/callback" {
         return false;
     }
-    matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]" | "::1"))
+    matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+    )
 }
 
 pub async fn validate_client_redirect(
@@ -78,7 +82,10 @@ pub async fn validate_client_redirect(
             .await
             .map_err(|error| ApiError::internal(format!("db: {error}")))?;
     let Some((redirect_uris,)) = row else {
-        return Err(ApiError::bad_request("invalid_client", "Cliente OAuth desconhecido."));
+        return Err(ApiError::bad_request(
+            "invalid_client",
+            "Cliente OAuth desconhecido.",
+        ));
     };
     if client_id == DESKTOP_CLIENT_ID {
         if is_loopback_redirect(redirect_uri) {
@@ -91,7 +98,12 @@ pub async fn validate_client_redirect(
     }
     let allowed = redirect_uris
         .as_array()
-        .map(|items| items.iter().filter_map(|v| v.as_str()).any(|v| v == redirect_uri))
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|v| v == redirect_uri)
+        })
         .unwrap_or(false);
     if allowed {
         Ok(())
@@ -125,8 +137,7 @@ fn validate_authorize_params(params: &AuthorizeParams) -> ApiResult<Vec<String>>
             "state é obrigatório e deve ter até 512 caracteres.",
         ));
     }
-    if params.code_challenge_method != "S256"
-        || !valid_pkce_value(&params.code_challenge, 43, 128)
+    if params.code_challenge_method != "S256" || !valid_pkce_value(&params.code_challenge, 43, 128)
     {
         return Err(ApiError::bad_request(
             "invalid_request",
@@ -175,7 +186,8 @@ pub async fn authorize(
     if let Err(error) = validate_authorize_params(&params) {
         return simple_message("Requisição inválida", &error.message);
     }
-    if let Err(error) = validate_client_redirect(&state, &params.client_id, &params.redirect_uri).await
+    if let Err(error) =
+        validate_client_redirect(&state, &params.client_id, &params.redirect_uri).await
     {
         return simple_message("Cliente inválido", &error.message);
     }
@@ -191,17 +203,16 @@ pub async fn authorize(
         Err(error) => return simple_message("Erro", &error.message),
     };
     let (user_id, cookie_token) = session;
-    let email: Option<String> = sqlx::query_as::<_, (Option<String>,)>(
-        "SELECT email_enc FROM users WHERE id = $1",
-    )
-    .bind(user_id)
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten()
-    .and_then(|(encrypted,)| encrypted)
-    .and_then(|value| {
-        state
+    let email: Option<String> =
+        sqlx::query_as::<_, (Option<String>,)>("SELECT email_enc FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|(encrypted,)| encrypted)
+            .and_then(|value| {
+                state
             .config
             .crypto
             .decrypt_user_email(user_id, &value)
@@ -209,7 +220,7 @@ pub async fn authorize(
                 tracing::error!(error = %error, user_id = %user_id, "falha ao decifrar e-mail");
             })
             .ok()
-    });
+            });
     let scopes = match validate_desktop_scopes(
         &params
             .scope
@@ -247,7 +258,8 @@ pub async fn authorize_consent(
     if let Err(error) = validate_authorize_params(&params) {
         return simple_message("Requisição inválida", &error.message);
     }
-    if let Err(error) = validate_client_redirect(&state, &params.client_id, &params.redirect_uri).await
+    if let Err(error) =
+        validate_client_redirect(&state, &params.client_id, &params.redirect_uri).await
     {
         return simple_message("Cliente inválido", &error.message);
     }
@@ -256,7 +268,7 @@ pub async fn authorize_consent(
         Ok(None) => return Redirect::to("/login").into_response(),
         Err(error) => return simple_message("Erro", &error.message),
     };
-    if !verify_csrf(&cookie_token, &params.csrf) {
+    if !crate::web::origin_allowed(&state, &headers) || !verify_csrf(&cookie_token, &params.csrf) {
         return simple_message("Sessão inválida", "Recarregue a página e tente novamente.");
     }
     let scopes = match validate_desktop_scopes(
@@ -290,7 +302,10 @@ pub async fn authorize_consent(
     .await;
     if let Err(error) = insert {
         tracing::error!(error = %error, "falha ao gravar código OAuth");
-        return simple_message("Erro", "Não foi possível concluir a autorização agora. Tente novamente.");
+        return simple_message(
+            "Erro",
+            "Não foi possível concluir a autorização agora. Tente novamente.",
+        );
     }
     crate::audit::record(
         &state,
@@ -335,18 +350,24 @@ pub struct TokenResponse {
 }
 
 fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
-    let mut response = (status, axum::Json(json!({ "error": error, "error_description": description }))).into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    let mut response = (
+        status,
+        axum::Json(json!({ "error": error, "error_description": description })),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
     response
 }
 
 fn token_json_response(body: &TokenResponse) -> Response {
     let mut response = axum::Json(body).into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
     response
 }
 
@@ -409,7 +430,10 @@ async fn insert_token_pair(
     })
 }
 
-async fn token_exchange_code(state: &AppState, request: TokenRequest) -> Result<TokenResponse, Response> {
+async fn token_exchange_code(
+    state: &AppState,
+    request: TokenRequest,
+) -> Result<TokenResponse, Response> {
     let code = request.code.unwrap_or_default();
     let verifier = request.code_verifier.unwrap_or_default();
     let client_id = request.client_id.unwrap_or_default();
@@ -429,47 +453,104 @@ async fn token_exchange_code(state: &AppState, request: TokenRequest) -> Result<
         ));
     }
     let Ok(mut tx) = state.pool.begin().await else {
-        return Err(oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "db indisponível"));
+        return Err(oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "Erro interno.",
+        ));
     };
-    let row: Option<(Uuid, String, String, String, String, chrono::DateTime<Utc>, Option<chrono::DateTime<Utc>>)> =
-        sqlx::query_as(
-            "SELECT user_id, client_id, redirect_uri, scope, code_challenge, expires_at, consumed_at
+    let row: Option<(
+        Uuid,
+        String,
+        String,
+        String,
+        String,
+        chrono::DateTime<Utc>,
+        Option<chrono::DateTime<Utc>>,
+    )> = sqlx::query_as(
+        "SELECT user_id, client_id, redirect_uri, scope, code_challenge, expires_at, consumed_at
                FROM oauth_codes
               WHERE code_hash = $1
               FOR UPDATE",
+    )
+    .bind(sha256_hex(&code))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| {
+        oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "Erro interno.",
         )
-        .bind(sha256_hex(&code))
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "db"))?;
-    let Some((user_id, stored_client, stored_redirect, scope, challenge, expires_at, consumed_at)) = row
+    })?;
+    let Some((user_id, stored_client, stored_redirect, scope, challenge, expires_at, consumed_at)) =
+        row
     else {
-        return Err(oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "Código inválido."));
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "Código inválido.",
+        ));
     };
     if consumed_at.is_some() || expires_at <= Utc::now() {
-        return Err(oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "Código expirado ou já usado."));
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "Código expirado ou já usado.",
+        ));
     }
     if stored_client != client_id || stored_redirect != redirect_uri {
-        return Err(oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "Cliente ou redirect_uri não conferem."));
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "Cliente ou redirect_uri não conferem.",
+        ));
     }
     if !constant_time_eq(&pkce_challenge(&verifier), &challenge) {
-        return Err(oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "PKCE inválido."));
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "PKCE inválido.",
+        ));
     }
     sqlx::query("UPDATE oauth_codes SET consumed_at = now() WHERE code_hash = $1")
         .bind(sha256_hex(&code))
         .execute(&mut *tx)
         .await
-        .map_err(|_| oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "db"))?;
+        .map_err(|_| {
+            oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "Erro interno.",
+            )
+        })?;
     let family_id = Uuid::new_v4();
     let issued = insert_token_pair(&mut tx, user_id, &stored_client, &scope, family_id)
         .await
         .map_err(|error| {
             tracing::error!(error = %error.message, "falha ao emitir tokens OAuth");
-            oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "Erro interno.")
+            oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "Erro interno.",
+            )
         })?;
-    tx.commit()
-        .await
-        .map_err(|_| oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "db"))?;
+    tx.commit().await.map_err(|_| {
+        oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "Erro interno.",
+        )
+    })?;
+    crate::audit::record(
+        state,
+        Some(user_id),
+        "oauth.token_issued",
+        None,
+        None,
+        json!({ "grantType": "authorization_code", "clientId": &stored_client, "scopes": &scope }),
+    )
+    .await;
     Ok(TokenResponse {
         access_token: issued.access_plain,
         token_type: "Bearer",
@@ -482,29 +563,60 @@ async fn token_exchange_code(state: &AppState, request: TokenRequest) -> Result<
 async fn token_refresh(state: &AppState, request: TokenRequest) -> Result<TokenResponse, Response> {
     let raw = request.refresh_token.unwrap_or_default();
     if raw.is_empty() {
-        return Err(oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "refresh_token obrigatório."));
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "refresh_token obrigatório.",
+        ));
     }
     let Ok(mut tx): Result<Transaction<'_, Postgres>, _> = state.pool.begin().await else {
-        return Err(oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "db indisponível"));
+        return Err(oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "Erro interno.",
+        ));
     };
-    let row: Option<(Uuid, Uuid, String, String, Uuid, chrono::DateTime<Utc>, Option<chrono::DateTime<Utc>>, Option<Uuid>)> =
-        sqlx::query_as(
-            "SELECT id, user_id, client_id, scope, family_id, expires_at, revoked_at, replaced_by
+    let row: Option<(
+        Uuid,
+        Uuid,
+        String,
+        String,
+        Uuid,
+        chrono::DateTime<Utc>,
+        Option<chrono::DateTime<Utc>>,
+        Option<Uuid>,
+    )> = sqlx::query_as(
+        "SELECT id, user_id, client_id, scope, family_id, expires_at, revoked_at, replaced_by
                FROM oauth_refresh_tokens
               WHERE token_hash = $1
               FOR UPDATE",
+    )
+    .bind(sha256_hex(&raw))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| {
+        oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "Erro interno.",
         )
-        .bind(sha256_hex(&raw))
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|_| oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "db"))?;
-    let Some((old_id, user_id, client_id, scope, family_id, expires_at, revoked_at, replaced_by)) = row
+    })?;
+    let Some((old_id, user_id, client_id, scope, family_id, expires_at, revoked_at, replaced_by)) =
+        row
     else {
-        return Err(oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "Refresh token inválido."));
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "Refresh token inválido.",
+        ));
     };
     if let Some(expected_client) = request.client_id.as_deref() {
         if !expected_client.is_empty() && expected_client != client_id {
-            return Err(oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "Cliente não confere."));
+            return Err(oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "Cliente não confere.",
+            ));
         }
     }
     // Reuse detection: a rotated/revoked refresh token means the family is compromised.
@@ -531,6 +643,15 @@ async fn token_refresh(state: &AppState, request: TokenRequest) -> Result<TokenR
         .execute(&mut *tx)
         .await;
         let _ = tx.commit().await;
+        crate::audit::record(
+            state,
+            Some(user_id),
+            "oauth.refresh_reuse_detected",
+            None,
+            None,
+            json!({ "clientId": &client_id }),
+        )
+        .await;
         return Err(oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
@@ -538,28 +659,54 @@ async fn token_refresh(state: &AppState, request: TokenRequest) -> Result<TokenR
         ));
     }
     if expires_at <= Utc::now() {
-        return Err(oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "Refresh token expirado."));
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "Refresh token expirado.",
+        ));
     }
-    let issued_placeholder = match insert_token_pair(&mut tx, user_id, &client_id, &scope, family_id).await {
-        Ok(issued) => issued,
-        Err(error) => {
-            tracing::error!(error = %error.message, "falha ao rotacionar tokens OAuth");
-            return Err(oauth_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "Erro interno.",
-            ));
-        }
-    };
-    sqlx::query("UPDATE oauth_refresh_tokens SET revoked_at = now(), replaced_by = $1 WHERE id = $2")
-        .bind(issued_placeholder.refresh_id)
-        .bind(old_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "db"))?;
-    tx.commit()
-        .await
-        .map_err(|_| oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "db"))?;
+    let issued_placeholder =
+        match insert_token_pair(&mut tx, user_id, &client_id, &scope, family_id).await {
+            Ok(issued) => issued,
+            Err(error) => {
+                tracing::error!(error = %error.message, "falha ao rotacionar tokens OAuth");
+                return Err(oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "Erro interno.",
+                ));
+            }
+        };
+    sqlx::query(
+        "UPDATE oauth_refresh_tokens SET revoked_at = now(), replaced_by = $1 WHERE id = $2",
+    )
+    .bind(issued_placeholder.refresh_id)
+    .bind(old_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| {
+        oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "Erro interno.",
+        )
+    })?;
+    tx.commit().await.map_err(|_| {
+        oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "Erro interno.",
+        )
+    })?;
+    crate::audit::record(
+        state,
+        Some(user_id),
+        "oauth.refresh_rotated",
+        None,
+        None,
+        json!({ "clientId": &client_id, "scopes": &scope }),
+    )
+    .await;
     Ok(TokenResponse {
         access_token: issued_placeholder.access_plain,
         token_type: "Bearer",
@@ -569,8 +716,46 @@ async fn token_refresh(state: &AppState, request: TokenRequest) -> Result<TokenR
     })
 }
 
+fn oauth_rate_limited() -> Response {
+    let mut response = oauth_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        "Muitas requisições. Aguarde um instante e tente novamente.",
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    response
+}
+
 /// `POST /oauth/token` — accepts `application/x-www-form-urlencoded` and JSON.
-pub async fn token(State(state): State<AppState>, body: bytes::Bytes) -> Response {
+pub async fn token(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    body: bytes::Bytes,
+) -> Response {
+    let ip = resolve_client_ip(&headers, peer, &state.config.trusted_proxy_cidrs);
+    match crate::rate_limit::check_shared(
+        &state.pool,
+        &state.config.crypto,
+        &format!("oauth-token:{ip}"),
+        state.config.oauth_rpm,
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => return oauth_rate_limited(),
+        Err(error) => {
+            tracing::error!(error = %error, "falha no rate limit do OAuth token");
+            return oauth_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "Serviço temporariamente indisponível.",
+            );
+        }
+    }
     let request: TokenRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(_) => match serde_urlencoded::from_bytes(&body) {
@@ -604,7 +789,33 @@ pub async fn token(State(state): State<AppState>, body: bytes::Bytes) -> Respons
 /// plus the legacy `refresh_token`/`access_token`/`code` aliases used by older
 /// clients. Revoking a refresh token revokes its whole family and all access
 /// tokens issued in that family.
-pub async fn revoke(State(state): State<AppState>, body: bytes::Bytes) -> Response {
+pub async fn revoke(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    body: bytes::Bytes,
+) -> Response {
+    let ip = resolve_client_ip(&headers, peer, &state.config.trusted_proxy_cidrs);
+    match crate::rate_limit::check_shared(
+        &state.pool,
+        &state.config.crypto,
+        &format!("oauth-revoke:{ip}"),
+        state.config.oauth_rpm,
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => return oauth_rate_limited(),
+        Err(error) => {
+            tracing::error!(error = %error, "falha no rate limit do OAuth revoke");
+            return oauth_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "Serviço temporariamente indisponível.",
+            );
+        }
+    }
     let request: TokenRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(_) => serde_urlencoded::from_bytes(&body).unwrap_or_default(),
@@ -619,15 +830,16 @@ pub async fn revoke(State(state): State<AppState>, body: bytes::Bytes) -> Respon
         return (StatusCode::OK, axum::Json(json!({ "revoked": true }))).into_response();
     }
     let hash = sha256_hex(&token);
-    let result: anyhow::Result<()> = async {
+    let result: anyhow::Result<Option<Uuid>> = async {
         let mut tx = state.pool.begin().await?;
-        let refresh_family: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT family_id FROM oauth_refresh_tokens WHERE token_hash = $1 FOR UPDATE",
+        let refresh_family: Option<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT family_id, user_id FROM oauth_refresh_tokens WHERE token_hash = $1 FOR UPDATE",
         )
         .bind(&hash)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some((family_id,)) = refresh_family {
+        let mut revoked_user = refresh_family.as_ref().map(|(_, user_id)| *user_id);
+        if let Some((family_id, _)) = refresh_family {
             sqlx::query(
                 "UPDATE oauth_refresh_tokens SET revoked_at = now()
                   WHERE family_id = $1 AND revoked_at IS NULL",
@@ -643,6 +855,14 @@ pub async fn revoke(State(state): State<AppState>, body: bytes::Bytes) -> Respon
             .execute(&mut *tx)
             .await?;
         }
+        if revoked_user.is_none() {
+            let access_user: Option<(Uuid,)> =
+                sqlx::query_as("SELECT user_id FROM oauth_access_tokens WHERE token_hash = $1")
+                    .bind(&hash)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            revoked_user = access_user.map(|(user_id,)| user_id);
+        }
         sqlx::query(
             "UPDATE oauth_access_tokens SET revoked_at = now()
               WHERE token_hash = $1 AND revoked_at IS NULL",
@@ -651,18 +871,33 @@ pub async fn revoke(State(state): State<AppState>, body: bytes::Bytes) -> Respon
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(revoked_user)
     }
     .await;
-    if let Err(error) = result {
-        tracing::error!(error = %error, "falha ao revogar token OAuth");
-        return oauth_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "Não foi possível revogar o token agora.",
-        );
+    match result {
+        Ok(revoked_user) => {
+            if let Some(user_id) = revoked_user {
+                crate::audit::record(
+                    &state,
+                    Some(user_id),
+                    "oauth.revoked",
+                    Some(&ip),
+                    None,
+                    json!({}),
+                )
+                .await;
+            }
+            (StatusCode::OK, axum::Json(json!({ "revoked": true }))).into_response()
+        }
+        Err(error) => {
+            tracing::error!(error = %error, "falha ao revogar token OAuth");
+            oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "Não foi possível revogar o token agora.",
+            )
+        }
     }
-    (StatusCode::OK, axum::Json(json!({ "revoked": true }))).into_response()
 }
 
 /// Helper for the web login flow.
@@ -689,11 +924,19 @@ mod tests {
     fn loopback_redirect_accepts_any_port_and_rejects_other_paths() {
         assert!(is_loopback_redirect("http://127.0.0.1:14567/auth/callback"));
         assert!(is_loopback_redirect("http://localhost:9999/auth/callback"));
-        assert!(!is_loopback_redirect("http://127.0.0.1:14567/auth/callback?x=1"));
+        assert!(!is_loopback_redirect(
+            "http://127.0.0.1:14567/auth/callback?x=1"
+        ));
         assert!(!is_loopback_redirect("http://127.0.0.1:14567/other"));
-        assert!(!is_loopback_redirect("https://127.0.0.1:14567/auth/callback"));
-        assert!(!is_loopback_redirect("http://evil.test:14567/auth/callback"));
-        assert!(!is_loopback_redirect("http://127.0.0.1:14567/auth/callback#frag"));
+        assert!(!is_loopback_redirect(
+            "https://127.0.0.1:14567/auth/callback"
+        ));
+        assert!(!is_loopback_redirect(
+            "http://evil.test:14567/auth/callback"
+        ));
+        assert!(!is_loopback_redirect(
+            "http://127.0.0.1:14567/auth/callback#frag"
+        ));
     }
 
     #[test]

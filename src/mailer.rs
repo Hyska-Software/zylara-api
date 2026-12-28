@@ -67,12 +67,29 @@ pub struct SmtpMailer {
     from: Mailbox,
 }
 
+fn smtp_credentials() -> anyhow::Result<Option<Credentials>> {
+    let user = std::env::var("SMTP_USERNAME")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let pass = std::env::var("SMTP_PASSWORD")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    match (user, pass) {
+        (None, None) => Ok(None),
+        (Some(user), Some(pass)) => Ok(Some(Credentials::new(user, pass))),
+        _ => anyhow::bail!("SMTP_USERNAME e SMTP_PASSWORD devem ser configurados juntos"),
+    }
+}
+
 impl SmtpMailer {
     pub fn from_config(config: &Config) -> anyhow::Result<Self> {
         let from: Mailbox = config
             .email_from
             .parse()
             .map_err(|error| anyhow::anyhow!("EMAIL_FROM inválido: {error}"))?;
+        let credentials = smtp_credentials()?;
         let builder = match config.smtp_security {
             SmtpSecurity::None => {
                 AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(config.smtp_host.as_str())
@@ -83,11 +100,8 @@ impl SmtpMailer {
                     config.smtp_host.as_str(),
                 )?
                 .port(config.smtp_port);
-                if let (Ok(user), Ok(pass)) = (
-                    std::env::var("SMTP_USERNAME"),
-                    std::env::var("SMTP_PASSWORD"),
-                ) {
-                    builder = builder.credentials(Credentials::new(user, pass));
+                if let Some(credentials) = credentials.clone() {
+                    builder = builder.credentials(credentials);
                 }
                 builder
             }
@@ -95,11 +109,8 @@ impl SmtpMailer {
                 let mut builder =
                     AsyncSmtpTransport::<Tokio1Executor>::relay(config.smtp_host.as_str())?
                         .port(config.smtp_port);
-                if let (Ok(user), Ok(pass)) = (
-                    std::env::var("SMTP_USERNAME"),
-                    std::env::var("SMTP_PASSWORD"),
-                ) {
-                    builder = builder.credentials(Credentials::new(user, pass));
+                if let Some(credentials) = credentials {
+                    builder = builder.credentials(credentials);
                 }
                 builder
             }

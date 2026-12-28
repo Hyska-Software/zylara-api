@@ -35,7 +35,8 @@ pub fn new_pkce() -> Result<(String, String)> {
 /// Generates `zyl_sk_<prefix>_<secret>`; only the prefix/last four/hash are stored.
 pub fn generate_api_key() -> Result<GeneratedApiKey> {
     let mut prefix_bytes = [0_u8; 6];
-    getrandom::getrandom(&mut prefix_bytes).map_err(|error| anyhow::anyhow!("entropia: {error}"))?;
+    getrandom::getrandom(&mut prefix_bytes)
+        .map_err(|error| anyhow::anyhow!("entropia: {error}"))?;
     let prefix = hex::encode(prefix_bytes);
     let secret = random_token("", 32)?;
     let plain = format!("zyl_sk_{prefix}_{secret}");

@@ -1,24 +1,42 @@
 {% extends "web/templates/base.html" %}
+{% block title %}Criar conta — ZylaraAI{% endblock %}
 {% block content %}
-<h1>Criar conta no ZylaraAI</h1>
-<p>Cadastre-se para comprar créditos e usar os modelos pelo app Zylara.</p>
-{% if error != "" %}<div class="error" role="alert">{{ error }}</div>{% endif %}
-{% if google_enabled %}
-<a class="button" href="{{ google_start_url }}">Continuar com Google</a>
-<p class="muted">ou cadastre-se com e-mail</p>
+<h1 id="auth-title">Criar conta no ZylaraAI</h1>
+<p class="lede">Cadastre-se para comprar créditos e usar os modelos pelo app Zylara.</p>
+{% if error != "" %}
+<div class="alert alert-error" role="alert">
+  <svg class="alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><path d="M12 16.5h.01"/></svg>
+  <span>{{ error }}</span>
+</div>
 {% endif %}
-<form method="post" action="/signup">
+{% if google_enabled %}
+<a class="btn btn-primary" href="{{ google_start_url }}">Continuar com Google</a>
+<p class="divider">ou cadastre-se com e-mail</p>
+{% endif %}
+<form method="post" action="/signup" class="form-stack">
   <input type="hidden" name="return_to" value="{{ return_to }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <label for="name">Nome (opcional)</label>
-  <input id="name" name="name" type="text" autocomplete="name" value="{{ name }}">
-  <label for="email">E-mail</label>
-  <input id="email" name="email" type="email" autocomplete="email" required value="{{ email }}">
-  <label for="password">Senha (mínimo 8 caracteres)</label>
-  <input id="password" name="password" type="password" autocomplete="new-password" minlength="8" required>
-  <button type="submit" {% if google_enabled %}class="secondary"{% endif %}>Criar conta com e-mail</button>
+  <div class="field">
+    <div class="field-head">
+      <label class="field-label" for="name">Nome</label>
+      <span class="field-hint" id="name-hint">Opcional</span>
+    </div>
+    <input class="input" id="name" name="name" type="text" autocomplete="name" aria-describedby="name-hint" value="{{ name }}">
+  </div>
+  <div class="field">
+    <label class="field-label" for="email">E-mail</label>
+    <input class="input" id="email" name="email" type="email" autocomplete="email" inputmode="email" spellcheck="false" required value="{{ email }}">
+  </div>
+  <div class="field">
+    <div class="field-head">
+      <label class="field-label" for="password">Senha</label>
+      <span class="field-hint" id="password-hint">Mínimo de 8 caracteres</span>
+    </div>
+    <input class="input" id="password" name="password" type="password" autocomplete="new-password" minlength="8" required aria-describedby="password-hint">
+  </div>
+  <button class="btn {% if google_enabled %}btn-secondary{% else %}btn-primary{% endif %}" type="submit">Criar conta com e-mail</button>
 </form>
-<div class="links">
-  <a href="{{ login_url }}">Já tenho conta — entrar</a>
+<div class="auth-links">
+  <a class="auth-link" href="{{ login_url }}">Já tenho conta — entrar</a>
 </div>
 {% endblock %}

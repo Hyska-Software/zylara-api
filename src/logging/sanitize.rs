@@ -26,6 +26,8 @@ const SECRET_PREFIXES: &[&str] = &[
     "__Host-zyl_session=",
     "zyl_csrf=",
     "__Host-zyl_csrf=",
+    "zyl_oidc=",
+    "__Host-zyl_oidc=",
     "sk_live_",
     "sk_test_",
     "pk_live_",
@@ -342,7 +344,11 @@ mod tests {
     fn finalize_metadata_enforces_field_and_size_limits() {
         let mut map = Map::new();
         for index in 0..40 {
-            insert_field(&mut map, &format!("field_{index}"), Value::String("x".into()));
+            insert_field(
+                &mut map,
+                &format!("field_{index}"),
+                Value::String("x".into()),
+            );
         }
         let value = finalize_metadata(map);
         let object = value.as_object().expect("metadata object");

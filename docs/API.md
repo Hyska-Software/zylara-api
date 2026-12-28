@@ -9,9 +9,10 @@ Boas práticas: cada requisição recebe um `x-request-id` (UUID) gerado pelo se
 ### 1.1 Conta web (browser)
 
 - `GET /login`, `POST /login`, `GET/POST /signup`, `POST /logout`, `GET /verify-email?token=…` (renderiza confirmação), `POST /verify-email` (consome o token), `GET/POST /forgot-password`, `GET/POST /reset-password`.
-- Formulários de login/cadastro/recuperação/reset usam CSRF double-submit (`zyl_csrf`; `__Host-zyl_csrf` sob HTTPS) + validação de `Origin`/`Sec-Fetch-Site`.
-- Cookie de sessão: `zyl_session` em dev e `__Host-zyl_session` sob HTTPS (`HttpOnly`, `SameSite=Lax`, `Secure`), hash SHA-256 no banco, 30 dias absolutos e 7 dias de inatividade. Em produção `__Host-` exige HTTPS, `Path=/` e sem `Domain`.
-- **Google OIDC**: `GET /auth/google/start?return_to=/caminho` → `303` para o Google e grava cookie `HttpOnly` de binding + transação em `oauth_login_states`; `GET /auth/google/callback` exige o cookie de binding, consome o estado atomicamente, troca o code, valida o ID token via JWKS (`iss`, `aud`, `exp`, `nonce`, `email_verified`, `kid` exato) e cria/vincula a conta por e-mail verificado. `return_to` só aceita caminho relativo same-origin. Conta local não verificada com o mesmo e-mail não é vinculada.
+- `return_to` aceita caminho relativo same-origin da API ou URL absoluta com origem exatamente igual a `PUBLIC_WEB_URL` (site console); qualquer outro destino cai em `/`. O Google OIDC usa a mesma regra.
+- Formulários de login/cadastro/recuperação/reset/verify usam CSRF double-submit (`zyl_csrf`; `__Host-zyl_csrf` sob HTTPS) + validação estrita de origem: `Origin` igual à API ou `Sec-Fetch-Site: same-origin|none` (sem ambos = rejeitado); `POST /logout` exige `x-zylara-csrf: 1` e envia `Clear-Site-Data`. Reset/verify têm rate limit por IP e token; o reset valida o token antes do Argon2. A CSP não permite scripts (`script-src 'none'`), usa `form-action 'self' <origem do site> http://127.0.0.1:* http://localhost:* http://[::1]:*` e as páginas HTML saem com `Cache-Control: no-store`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin` e `X-Robots-Tag: noindex, nofollow`.
+- Cookie de sessão: `zyl_session` em dev e `__Host-zyl_session` sob HTTPS (`HttpOnly`, `SameSite=Lax`, `Secure`), hash SHA-256 no banco, 30 dias absolutos e 7 dias de inatividade. Em HTTPS apenas os nomes `__Host-` são aceitos (fallback legado só em HTTP de desenvolvimento), e o logout expira os nomes legados também.
+- **Google OIDC**: `GET /auth/google/start?return_to=/caminho` → `303` para o Google e grava cookie `HttpOnly` de binding + transação em `oauth_login_states`; `GET /auth/google/callback` exige o cookie de binding, consome o estado atomicamente, troca o code, valida o ID token via JWKS (`iss`, `aud`, `exp`, `nonce`, `email_verified`, `kid` exato) e cria/vincula a conta por e-mail verificado. `return_to` aceita o mesmo conjunto do login: caminho relativo same-origin da API ou URL absoluta com origem igual a `PUBLIC_WEB_URL`. Conta local não verificada com o mesmo e-mail não é vinculada.
 - **Dados em repouso:** e-mail, nome, `stripe_customer_id`, subject OAuth e e-mails de identidade são cifrados com AES-256-GCM (AAD por campo/linha, keyring versionado). Buscas usam blind index HMAC-SHA-256; senhas usam Argon2id e tokens são armazenados apenas como hash. O backfill é feito por `backfill-encryption` antes de `migrations-manual/0006_drop_plaintext.sql`.
 
 ### 1.2 OAuth 2.0 do desktop (Authorization Code + PKCE S256)
@@ -21,7 +22,7 @@ Cliente público `zylara-desktop`. Redirect permitido: `http://127.0.0.1:<qualqu
 1. `GET /oauth/authorize?client_id=zylara-desktop&redirect_uri=…&response_type=code&scope=…&state=…&code_challenge=…&code_challenge_method=S256`
    - sem sessão web → redireciona para `/login?return_to=…`;
    - com sessão → página de consentimento (CSRF derivado do cookie de sessão) → `POST /oauth/authorize` → `303` para `redirect_uri?code=…&state=…`.
-2. `POST /oauth/token` (`application/x-www-form-urlencoded` ou JSON):
+2. `POST /oauth/token` (`application/x-www-form-urlencoded` ou JSON; rate limit `OAUTH_RPM` por IP; erros internos genéricos):
    - `grant_type=authorization_code` + `code`, `redirect_uri`, `client_id`, `code_verifier` → `{access_token, token_type:"Bearer", expires_in:900, refresh_token, scope}`.
    - `grant_type=refresh_token` + `refresh_token`, `client_id` → novo par; o refresh antigo é revogado e marcado com `replaced_by`.
    - Reutilizar um refresh já rotacionado/revogado revoga a família inteira e os access tokens emitidos nela → `400 {"error":"invalid_grant"}`.
@@ -35,7 +36,9 @@ Access tokens são opacos (`zyl_at_…`), armazenados só como hash, com 15 min 
 
 Formato `zyl_sk_<prefixo_hex>_<segredo_base64url>`. O banco guarda prefixo, hash SHA-256, últimos 4 caracteres e escopos (`["inference"]`). A chave completa só é exibida na criação e expira em 365 dias (`expiresAt` na listagem; keys expiradas deixam de autenticar). Envie em `Authorization: Bearer zyl_sk_…` ou `x-api-key`; **não** é aceita API key em query string (`?key=`/`?api_key=` são ignorados).
 
-## 2. Conta e uso (Bearer OAuth)
+## 2. Conta e uso (Bearer OAuth ou sessão web do site)
+
+Os endpoints abaixo aceitam **Bearer OAuth** (desktop) ou, no console do site, o cookie de sessão web `zyl_session`/`__Host-zyl_session` enviado com `credentials: 'include'` a partir de uma origem permitida (`PUBLIC_WEB_URL` ou `PUBLIC_API_URL`). O CORS responde `Access-Control-Allow-Credentials: true` apenas para essas origens. Mutações com cookie exigem também `Origin` permitido **e** o header `x-zylara-csrf: 1`; sem isso a API responde `403 invalid_csrf`. Requisições com Bearer não precisam desses headers.
 
 | Método | Rota | Escopo | Descrição |
 | --- | --- | --- | --- |
@@ -48,6 +51,7 @@ Formato `zyl_sk_<prefixo_hex>_<segredo_base64url>`. O banco guarda prefixo, hash
 | GET | `/v1/account/api-keys` | keys:read | Lista chaves ativas mascaradas (inclui `expiresAt`) |
 | POST | `/v1/account/api-keys` | keys:write | `{name}` → `201 {key:{…}, secret:"zyl_sk_…"}` (segredo uma única vez; validade 365 dias) |
 | DELETE | `/v1/account/api-keys/{id}` | keys:write | Revoga a chave |
+| POST | `/v1/auth/logout` | sessão web | Revoga a sessão do navegador e limpa cookies; exige `Origin` permitido + `x-zylara-csrf: 1`; idempotente → `{ok:true}` |
 
 `overview`:
 ```json
@@ -65,14 +69,15 @@ Dinheiro é sempre inteiro em `micro-USD` (1 USD = 1.000.000). Datas de filtro a
 
 - `GET /v1/billing/packs` (escopo `billing:read`) → `{currency:"usd", packs:[{id,name,description,amountCents,creditsMicroUsd}]}`.
 - `POST /v1/billing/checkout-sessions` `{packId}` → `{purchaseId, sessionId, url, packId, amountCents, creditsMicroUsd, currency}`. Cria/reutiliza o customer Stripe, cria uma `purchase` pendente e uma Checkout Session (`mode=payment`, metadata `user_id`/`pack_id`/`purchase_id`, `client_reference_id`, `automatic_tax` configurável). Abra `url` no navegador do sistema. Exige e-mail verificado.
-- `POST /v1/billing/portal-sessions` → `{url}` do Billing Portal (requer customer existente).
-- `GET /billing/success?session_id=…` e `GET /billing/cancel` são páginas HTML mínimas de retorno.
+- `POST /v1/billing/portal-sessions` → `{url}` do Billing Portal (requer customer existente; idempotência única por sessão; URL precisa ser `https`).
+- Por padrão o Stripe retorna para `${PUBLIC_WEB_URL}/billing?checkout=success&session_id=…` e `${PUBLIC_WEB_URL}/billing?checkout=cancel` (o console do LuminaSite). As páginas mínimas `GET /billing/success?session_id=…` e `GET /billing/cancel` continuam disponíveis na API e podem ser usadas via `STRIPE_SUCCESS_URL`/`STRIPE_CANCEL_URL`.
+- O retorno `checkout=success` não confirma o crédito por si só: o painel do site deve atualizar o overview após o webhook `checkout.session.completed` creditar a carteira.
 
 ### Webhook Stripe
 
 `POST /webhooks/stripe` — corpo bruto + header `Stripe-Signature: t=…,v1=…`; HMAC-SHA256 sobre `"{t}.{payload}"`, tolerância de 300 s, comparação em tempo constante. Sem segredo configurado → `503`; assinatura inválida → `400`. O evento é reivindicado com lease em `stripe_events` (`received`/`processing`/`processed`/`failed`): duplicatas processadas retornam 200, enquanto eventos não processados ou com lease expirado são reprocessados (crash-safe). Compra, saldo, ledger e status são atualizados na mesma transação com `SELECT … FOR UPDATE`; reembolsos/disputas concorrentes são serializados e limitados ao valor original.
 
-- `checkout.session.completed`: se `payment_status == "paid"`, credita `credits_micro_usd` no ledger (`idempotency_key = purchase:<purchaseId>`) e marca a compra como paga; caso contrário guarda o `payment_intent` e aguarda.
+- `checkout.session.completed`: exige `metadata.purchase_id/user_id/pack_id` iguais à compra, `currency` igual e `amount_subtotal` (fallback `amount_total`) igual a `purchases.amount_cents` (o subtotal preserva o imposto automático); divergência vira `rejected:<motivo>` sem creditar. Se `payment_status == "paid"`, credita `credits_micro_usd` no ledger (`idempotency_key = purchase:<purchaseId>`) e marca a compra como paga; caso contrário guarda o `payment_intent` e aguarda.
 - `checkout.session.async_payment_succeeded`: credita; `checkout.session.async_payment_failed`: marca `failed`.
 - `charge.refunded`: calcula o delta de `amount_refunded`, reverte créditos proporcionalmente (arredondamento meio-para-cima) com chave `refund:<chargeId>:<amount_refunded>`; saldo pode ficar negativo e bloqueia novas requisições.
 - `charge.dispute.created`: consulta o charge no Stripe se necessário, debita proporcionalmente (`dispute:<disputeId>`), marca `disputed`; `charge.dispute.closed` com `status=won` re-credita (`dispute_won:<disputeId>`), `lost` mantém o débito.
@@ -137,7 +142,7 @@ Cada rota usa o envelope do seu protocolo, sempre com um código estável:
 
 Códigos: `invalid_api_key` (401), `insufficient_credits` (402, `details.requiredMicros/availableMicros`), `quota_exceeded` (402, `details.resetAt`), `invalid_request`/`bad_request` (400), `protocol_not_supported` (400), `model_not_found` (404), `model_unavailable` (404/503), `catalog_not_ready` (503), `rate_limited` (429), `request_too_large` (413), `upstream_unavailable` (502/504). Erros 4xx/5xx do upstream antes do stream liberam o hold e não custam créditos.
 
-Limites: corpo de inferência até 25 MB; rate limit compartilhado em Postgres por API key (`INFERENCE_RPM`, padrão 120/min; `/v1/models` tem limite mais folgado), limite de concorrência (`INFERENCE_CONCURRENCY`, padrão 64), timeout total de resposta não-stream (`NON_STREAMING_TIMEOUT_SECS`, padrão 120 s) e limite de 32 MB para respostas não-stream. Logs (console e `active_logs`) são estruturados e sanitizados: registram request id, método, path sem query string, status, latência, ator (`userId`/`apiKeyId`), `errorCode`, upstream/modelo e metadados de uso; IP e User-Agent só como hash. Nunca registram prompts, respostas, corpos, cookies, headers de autorização, query strings sensíveis, e-mails nem chaves; mensagens são redigidas/truncadas. `active_logs` tem retenção configurável (`ACTIVE_LOG_RETENTION_DAYS`, padrão 30 dias) e limpeza horária. Respostas sensíveis usam `Cache-Control: no-store`; páginas HTML enviam CSP, `frame-ancestors 'none'`, `nosniff`, `Referrer-Policy: no-referrer` e HSTS sob HTTPS.
+Limites: corpo de inferência até 25 MB; formulários web/OAuth até 64 KB; JSON de conta/billing até 256 KB; webhook Stripe até 2 MB; rate limit compartilhado em Postgres por API key (`INFERENCE_RPM`, padrão 120/min; `/v1/models` tem limite mais folgado), limite de concorrência (`INFERENCE_CONCURRENCY`, padrão 64), timeout total de resposta não-stream (`NON_STREAMING_TIMEOUT_SECS`, padrão 120 s), limite de 32 MB para respostas não-stream, `model` limitado a 200 caracteres e respostas de inferência com `Cache-Control: no-store`. Logs (console e `active_logs`) são estruturados e sanitizados: registram request id, método, path sem query string, status, latência, ator (`userId`/`apiKeyId`), `errorCode`, upstream/modelo e metadados de uso; IP e User-Agent só como hash. Nunca registram prompts, respostas, corpos, cookies, headers de autorização, query strings sensíveis, e-mails nem chaves; mensagens são redigidas/truncadas. `active_logs` tem retenção configurável (`ACTIVE_LOG_RETENTION_DAYS`, padrão 30 dias) e limpeza horária. Respostas sensíveis usam `Cache-Control: no-store`; páginas HTML enviam CSP, `frame-ancestors 'none'`, `nosniff`, `Referrer-Policy: no-referrer` e HSTS sob HTTPS.
 
 ## 5. Health
 

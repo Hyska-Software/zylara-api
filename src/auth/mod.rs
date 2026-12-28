@@ -7,7 +7,7 @@ pub mod password;
 pub mod session;
 pub mod tokens;
 
-use axum::http::HeaderMap;
+use axum::http::{header, HeaderMap};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -114,7 +114,11 @@ pub fn credential_from_headers(headers: &HeaderMap) -> Option<String> {
             return Some(trimmed.to_string());
         }
     }
-    let header = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let header = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .trim();
     let (scheme, token) = header.split_once(' ')?;
     if scheme.eq_ignore_ascii_case("bearer") {
         let token = token.trim();
@@ -131,9 +135,8 @@ pub async fn require_account(
     headers: &HeaderMap,
     scope: &str,
 ) -> ApiResult<AccountAuth> {
-    let token = credential_from_headers(headers).ok_or_else(|| {
-        ApiError::unauthorized("invalid_token", "Token de acesso ausente.")
-    })?;
+    let token = credential_from_headers(headers)
+        .ok_or_else(|| ApiError::unauthorized("invalid_token", "Token de acesso ausente."))?;
     if !token.starts_with("zyl_at_") {
         return Err(ApiError::unauthorized(
             "invalid_token",
@@ -168,6 +171,84 @@ pub async fn require_account(
     Ok(auth)
 }
 
+fn has_account_credential(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::AUTHORIZATION) || headers.contains_key("x-api-key")
+}
+
+/// True when the request carries an allowed browser `Origin` (site or API) and
+/// the custom CSRF header required for cookie-authenticated mutations.
+pub fn web_write_allowed(state: &AppState, headers: &HeaderMap) -> bool {
+    let csrf_ok = headers
+        .get("x-zylara-csrf")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false);
+    if !csrf_ok {
+        return false;
+    }
+    headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|origin| state.config.is_allowed_origin(origin))
+}
+
+async fn web_session_auth(state: &AppState, headers: &HeaderMap) -> ApiResult<AccountAuth> {
+    let Some((user_id, _)) = crate::auth::session::resolve_browser_session(state, headers).await?
+    else {
+        return Err(ApiError::unauthorized(
+            "invalid_token",
+            "Sessão web ausente ou expirada.",
+        ));
+    };
+    Ok(AccountAuth {
+        user_id,
+        client_id: "zylara-web".to_string(),
+        scopes: DESKTOP_SCOPES
+            .iter()
+            .map(|scope| (*scope).to_string())
+            .collect(),
+    })
+}
+
+/// Read-only account access: accepts the desktop OAuth bearer token or the
+/// browser session cookie used by the site console.
+pub async fn require_account_read(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: &str,
+) -> ApiResult<AccountAuth> {
+    if has_account_credential(headers) {
+        return require_account(state, headers, scope).await;
+    }
+    let auth = web_session_auth(state, headers).await?;
+    auth.require(scope)?;
+    crate::logging::record_actor(Some(auth.user_id), None);
+    Ok(auth)
+}
+
+/// State-changing account access: bearer tokens keep the desktop contract;
+/// the browser session additionally requires an allowed `Origin` and the
+/// `x-zylara-csrf: 1` header (CORS preflight + double protection).
+pub async fn require_account_write(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: &str,
+) -> ApiResult<AccountAuth> {
+    if has_account_credential(headers) {
+        return require_account(state, headers, scope).await;
+    }
+    let auth = web_session_auth(state, headers).await?;
+    if !web_write_allowed(state, headers) {
+        return Err(ApiError::forbidden(
+            "invalid_csrf",
+            "Origem ou token CSRF inválido.",
+        ));
+    }
+    auth.require(scope)?;
+    crate::logging::record_actor(Some(auth.user_id), None);
+    Ok(auth)
+}
+
 /// Parses `zyl_sk_<prefix>_<secret>` and returns `(prefix, full)`.
 pub fn parse_api_key(raw: &str) -> Option<(String, String)> {
     let trimmed = raw.trim();
@@ -185,9 +266,8 @@ pub fn parse_api_key(raw: &str) -> Option<(String, String)> {
 pub async fn require_api_key(state: &AppState, headers: &HeaderMap) -> ApiResult<ApiKeyAuth> {
     let raw = credential_from_headers(headers)
         .ok_or_else(|| ApiError::unauthorized("invalid_api_key", "API key ausente."))?;
-    let (prefix, full) = parse_api_key(&raw).ok_or_else(|| {
-        ApiError::unauthorized("invalid_api_key", "API key inválida.")
-    })?;
+    let (prefix, full) = parse_api_key(&raw)
+        .ok_or_else(|| ApiError::unauthorized("invalid_api_key", "API key inválida."))?;
     let row: Option<(Uuid, Uuid, String, Vec<String>, String)> = sqlx::query_as(
         "SELECT k.id, k.user_id, k.key_hash, k.scopes, u.status
            FROM api_keys k
@@ -243,7 +323,8 @@ mod tests {
 
     #[test]
     fn scopes_are_normalized_and_validated() {
-        let scopes = validate_desktop_scopes(&["usage:read".into(), "account:read".into()]).unwrap();
+        let scopes =
+            validate_desktop_scopes(&["usage:read".into(), "account:read".into()]).unwrap();
         assert_eq!(scopes, vec!["account:read", "usage:read"]);
         assert!(validate_desktop_scopes(&["admin".into()]).is_err());
         assert!(

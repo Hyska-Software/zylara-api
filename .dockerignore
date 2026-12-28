@@ -2,6 +2,9 @@ target
 .env
 .env.*
 !.env.example
+!.env.production.example
+deploy/production/certs
+deploy/production/*.log
 .git
 .gitignore
 **/*.pem

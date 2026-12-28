@@ -31,10 +31,11 @@ async fn lock_or_create_wallet(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: Uuid,
 ) -> anyhow::Result<i64> {
-    let _ = sqlx::query("INSERT INTO wallets (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING")
-        .bind(user_id)
-        .execute(&mut **tx)
-        .await?;
+    let _ =
+        sqlx::query("INSERT INTO wallets (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING")
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?;
     let row = sqlx::query("SELECT balance_micro_usd FROM wallets WHERE user_id = $1 FOR UPDATE")
         .bind(user_id)
         .fetch_one(&mut **tx)

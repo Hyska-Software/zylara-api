@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::auth::{require_account, AccountAuth};
+use crate::auth::{require_account_read, require_account_write, AccountAuth};
 use crate::billing::stripe::{CheckoutSessionParams, StripeClient};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -75,6 +75,42 @@ pub fn packs_json(state: &AppState) -> Value {
     })
 }
 
+async fn billing_mutation_allowed(state: &AppState, user_id: Uuid, action: &str) -> ApiResult<()> {
+    let allowed = crate::rate_limit::check_shared(
+        &state.pool,
+        &state.config.crypto,
+        &format!("mutation:{action}:{user_id}"),
+        state.config.mutation_rpm,
+        std::time::Duration::from_secs(300),
+    )
+    .await
+    .map_err(|error| ApiError::internal(format!("rate limit: {error}")))?;
+    if allowed {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Muitas operações de cobrança em pouco tempo. Aguarde alguns minutos.",
+        ))
+    }
+}
+
+fn require_https_checkout_url(url: &str) -> ApiResult<()> {
+    if url::Url::parse(url)
+        .ok()
+        .is_some_and(|parsed| parsed.scheme() == "https" && parsed.host_str().is_some())
+    {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "billing_unavailable",
+            "O provedor de pagamento retornou uma URL inválida.",
+        ))
+    }
+}
+
 /// Creates (or reuses) the Stripe customer and returns a Checkout Session URL.
 /// The caller is the authenticated desktop app or the future site console.
 pub async fn create_checkout_session(
@@ -83,9 +119,10 @@ pub async fn create_checkout_session(
     pack_id: &str,
 ) -> ApiResult<Value> {
     auth.require("account:write")?;
-    let pack = state.config.pack(pack_id).ok_or_else(|| {
-        ApiError::not_found("pack_not_found", "Pack de créditos não encontrado.")
-    })?;
+    let pack = state
+        .config
+        .pack(pack_id)
+        .ok_or_else(|| ApiError::not_found("pack_not_found", "Pack de créditos não encontrado."))?;
     let account = load_billing_account(state, auth.user_id).await?;
     if !account.email_verified {
         return Err(ApiError::forbidden(
@@ -175,10 +212,12 @@ pub async fn create_checkout_session(
         Ok(session) => session,
         Err(error) => {
             tracing::error!(error = %error, "falha ao criar sessão Stripe Checkout");
-            let _ = sqlx::query("UPDATE purchases SET status = 'failed', updated_at = now() WHERE id = $1")
-                .bind(purchase_id)
-                .execute(&state.pool)
-                .await;
+            let _ = sqlx::query(
+                "UPDATE purchases SET status = 'failed', updated_at = now() WHERE id = $1",
+            )
+            .bind(purchase_id)
+            .execute(&state.pool)
+            .await;
             return Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "billing_unavailable",
@@ -186,6 +225,15 @@ pub async fn create_checkout_session(
             ));
         }
     };
+    if let Err(error) = require_https_checkout_url(&session.url) {
+        tracing::error!(url = %session.url, "Stripe retornou URL de checkout não-HTTPS");
+        let _ =
+            sqlx::query("UPDATE purchases SET status = 'failed', updated_at = now() WHERE id = $1")
+                .bind(purchase_id)
+                .execute(&state.pool)
+                .await;
+        return Err(error);
+    }
     let session_hash = state.config.crypto.stripe_session_hash(&session.id);
     sqlx::query(
         "UPDATE purchases SET stripe_checkout_session_hash = $1, updated_at = now() WHERE id = $2",
@@ -243,6 +291,7 @@ pub async fn create_portal_session(state: &AppState, auth: &AccountAuth) -> ApiR
                 "Não foi possível abrir o portal de cobrança agora.",
             )
         })?;
+    require_https_checkout_url(&url)?;
     crate::audit::record(
         state,
         Some(auth.user_id),
@@ -257,7 +306,7 @@ pub async fn create_portal_session(state: &AppState, auth: &AccountAuth) -> ApiR
 
 /// `GET /v1/billing/packs`.
 pub async fn packs(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
-    let _auth = require_account(&state, &headers, "billing:read").await?;
+    let _auth = require_account_read(&state, &headers, "billing:read").await?;
     Ok(Json(packs_json(&state)))
 }
 
@@ -274,7 +323,8 @@ pub async fn checkout(
     headers: HeaderMap,
     Json(request): Json<CheckoutRequest>,
 ) -> ApiResult<Json<Value>> {
-    let auth = require_account(&state, &headers, "account:write").await?;
+    let auth = require_account_write(&state, &headers, "account:write").await?;
+    billing_mutation_allowed(&state, auth.user_id, "billing-checkout").await?;
     if request.pack_id.trim().is_empty() {
         return Err(ApiError::bad_request(
             "invalid_pack",
@@ -288,6 +338,7 @@ pub async fn checkout(
 
 /// `POST /v1/billing/portal-sessions`.
 pub async fn portal(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
-    let auth = require_account(&state, &headers, "account:write").await?;
+    let auth = require_account_write(&state, &headers, "account:write").await?;
+    billing_mutation_allowed(&state, auth.user_id, "billing-portal").await?;
     Ok(Json(create_portal_session(&state, &auth).await?))
 }

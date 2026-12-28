@@ -75,9 +75,8 @@ pub fn build_upstream_url(
         Protocol::OpenAiResponses => format!("{base}/responses"),
         Protocol::Anthropic => format!("{base}/messages"),
         Protocol::Google => {
-            let action = google_action.ok_or_else(|| {
-                ApiError::bad_request("invalid_action", "Ação Google inválida.")
-            })?;
+            let action = google_action
+                .ok_or_else(|| ApiError::bad_request("invalid_action", "Ação Google inválida."))?;
             if action != google_stream_action() && action != google_buffered_action() {
                 return Err(ApiError::bad_request(
                     "invalid_action",
@@ -121,9 +120,7 @@ pub fn apply_request_plan(
                 object.insert("max_tokens".into(), json!(cap));
             }
             if stream {
-                let options = object
-                    .entry("stream_options")
-                    .or_insert_with(|| json!({}));
+                let options = object.entry("stream_options").or_insert_with(|| json!({}));
                 if let Some(options) = options.as_object_mut() {
                     options.insert("include_usage".into(), json!(true));
                 } else {
@@ -184,11 +181,23 @@ mod tests {
             "https://upstream.test/v1/messages"
         );
         assert_eq!(
-            build_upstream_url(&target, Protocol::Google, "gemini-x", Some("streamGenerateContent")).unwrap(),
+            build_upstream_url(
+                &target,
+                Protocol::Google,
+                "gemini-x",
+                Some("streamGenerateContent")
+            )
+            .unwrap(),
             "https://upstream.test/v1/models/gemini-x:streamGenerateContent?alt=sse"
         );
         assert_eq!(
-            build_upstream_url(&target, Protocol::Google, "gemini-x", Some("generateContent")).unwrap(),
+            build_upstream_url(
+                &target,
+                Protocol::Google,
+                "gemini-x",
+                Some("generateContent")
+            )
+            .unwrap(),
             "https://upstream.test/v1/models/gemini-x:generateContent"
         );
         assert!(build_upstream_url(&target, Protocol::Google, "gemini-x", Some("delete")).is_err());
@@ -202,19 +211,37 @@ mod tests {
             "max_completion_tokens": 5000,
             "stream": true
         });
-        apply_request_plan(Protocol::OpenAiChat, &mut chat, "upstream-id", &plan(321), true);
+        apply_request_plan(
+            Protocol::OpenAiChat,
+            &mut chat,
+            "upstream-id",
+            &plan(321),
+            true,
+        );
         assert_eq!(chat["model"], "upstream-id");
         assert_eq!(chat["max_completion_tokens"], 321);
         assert_eq!(chat["stream_options"]["include_usage"], true);
         assert!(!chat.as_object().unwrap().contains_key("max_tokens"));
 
         let mut chat_plain = json!({ "model": "x", "messages": [] });
-        apply_request_plan(Protocol::OpenAiChat, &mut chat_plain, "y", &plan(100), false);
+        apply_request_plan(
+            Protocol::OpenAiChat,
+            &mut chat_plain,
+            "y",
+            &plan(100),
+            false,
+        );
         assert_eq!(chat_plain["max_tokens"], 100);
         assert!(chat_plain.get("stream_options").is_none());
 
         let mut responses = json!({ "model": "x", "input": "hi" });
-        apply_request_plan(Protocol::OpenAiResponses, &mut responses, "y", &plan(50), true);
+        apply_request_plan(
+            Protocol::OpenAiResponses,
+            &mut responses,
+            "y",
+            &plan(50),
+            true,
+        );
         assert_eq!(responses["max_output_tokens"], 50);
 
         let mut anthropic = json!({ "model": "x", "max_tokens": 9000, "stream": true });

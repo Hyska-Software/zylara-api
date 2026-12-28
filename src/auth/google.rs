@@ -15,7 +15,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::auth::session::{cookie_from_headers, create_browser_session, session_cookie};
+use crate::auth::session::{
+    accepts_legacy_cookie_fallback, cookie_from_headers, create_browser_session, session_cookie,
+};
 use crate::auth::tokens::{new_pkce, random_token};
 use crate::client_ip::resolve_client_ip;
 use crate::error::{ApiError, ApiResult};
@@ -61,6 +63,10 @@ fn clear_oidc_binding_cookie(public_api_url: &str) -> String {
         "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}",
         oidc_binding_cookie_name(public_api_url)
     )
+}
+
+fn legacy_oidc_binding_cookie_expired() -> String {
+    format!("{OIDC_BINDING_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,12 +150,56 @@ pub fn safe_return_to(raw: &str) -> String {
     }
 }
 
-fn safe_message(title: &str, message: &str) -> Response {
+fn same_origin(left: &url::Url, right: &url::Url) -> bool {
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
+/// Post-login destinations for the site console: relative API paths keep the
+/// existing flow, and absolute URLs are accepted only when they target the
+/// exact `PUBLIC_WEB_URL` origin (no userinfo, other host or scheme). Anything
+/// else falls back to the API root.
+pub fn safe_return_to_for_web(raw: &str, public_web_url: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "/".to_string();
+    }
+    if trimmed.starts_with('/') {
+        return safe_return_to(trimmed);
+    }
+    if trimmed.contains('\\') || trimmed.contains('\r') || trimmed.contains('\n') {
+        return "/".to_string();
+    }
+    let Ok(target) = url::Url::parse(trimmed) else {
+        return "/".to_string();
+    };
+    if !matches!(target.scheme(), "http" | "https")
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || target.fragment().is_some()
+    {
+        return "/".to_string();
+    }
+    let Ok(base) = url::Url::parse(public_web_url) else {
+        return "/".to_string();
+    };
+    if !same_origin(&target, &base) || target.path().is_empty() || !target.path().starts_with('/') {
+        return "/".to_string();
+    }
+    target.to_string()
+}
+
+fn safe_message_status(status: StatusCode, title: &str, message: &str) -> Response {
     let page = MessageTemplate::new(title, message).with_link("/login", "Ir para o login");
     match page.render() {
-        Ok(html) => (StatusCode::BAD_REQUEST, Html(html)).into_response(),
-        Err(_) => (StatusCode::BAD_REQUEST, message.to_string()).into_response(),
+        Ok(html) => (status, Html(html)).into_response(),
+        Err(_) => (status, message.to_string()).into_response(),
     }
+}
+
+fn safe_message(title: &str, message: &str) -> Response {
+    safe_message_status(StatusCode::BAD_REQUEST, title, message)
 }
 
 /// `GET /auth/google/start`.
@@ -168,6 +218,7 @@ pub async fn start(
     let ip = resolve_client_ip(&headers, peer, &state.config.trusted_proxy_cidrs);
     match crate::rate_limit::check_shared(
         &state.pool,
+        &state.config.crypto,
         &format!("google-start:{ip}"),
         state.config.login_rpm,
         Duration::from_secs(300),
@@ -176,7 +227,11 @@ pub async fn start(
     {
         Ok(true) => {}
         Ok(false) => {
-            return safe_message("Muitas tentativas", "Aguarde alguns minutos e tente novamente.");
+            return safe_message_status(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Muitas tentativas",
+                "Aguarde alguns minutos e tente novamente.",
+            );
         }
         Err(error) => {
             tracing::error!(error = %error, "falha no rate limit do login Google");
@@ -196,7 +251,7 @@ pub async fn start(
     let Ok(binding_token) = random_token("", 32) else {
         return safe_message("Erro", "Falha ao gerar binding.");
     };
-    let return_to = safe_return_to(&query.return_to);
+    let return_to = safe_return_to_for_web(&query.return_to, &state.config.public_web_url);
     let state_hash = crate::auth::sha256_hex(&state_token);
     let binding_hash = crate::auth::sha256_hex(&binding_token);
     let code_verifier_enc = match state
@@ -271,23 +326,47 @@ pub async fn start(
 /// `GET /auth/google/callback`.
 pub async fn callback(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(query): Query<GoogleCallbackQuery>,
 ) -> Response {
+    let ip = resolve_client_ip(&headers, peer, &state.config.trusted_proxy_cidrs);
+    match crate::rate_limit::check_shared(
+        &state.pool,
+        &state.config.crypto,
+        &format!("google-callback:{ip}"),
+        state.config.login_rpm,
+        Duration::from_secs(300),
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return safe_message_status(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Muitas tentativas",
+                "Aguarde alguns minutos e tente novamente.",
+            );
+        }
+        Err(error) => {
+            tracing::error!(error = %error, "falha no rate limit do callback Google");
+            return safe_message("Erro", "Serviço temporariamente indisponível.");
+        }
+    }
     if !query.error.is_empty() {
-        return safe_message(
-            "Login não concluído",
-            "O login com Google foi cancelado.",
-        );
+        return safe_message("Login não concluído", "O login com Google foi cancelado.");
     }
     if query.code.is_empty() || query.state.is_empty() {
         return safe_message("Requisição inválida", "Retorno do Google incompleto.");
     }
+    let legacy_binding = accepts_legacy_cookie_fallback(&state.config.public_api_url)
+        .then(|| cookie_from_headers(&headers, OIDC_BINDING_COOKIE))
+        .flatten();
     let Some(binding_token) = cookie_from_headers(
         &headers,
         oidc_binding_cookie_name(&state.config.public_api_url),
     )
-    .or_else(|| cookie_from_headers(&headers, OIDC_BINDING_COOKIE)) else {
+    .or(legacy_binding) else {
         return safe_message(
             "Sessão expirada",
             "O login com Google expirou ou não pertence a este navegador. Tente novamente.",
@@ -352,10 +431,20 @@ pub async fn callback(
         Ok(token) => token,
         Err(error) => return safe_message("Erro", &error.message),
     };
+    crate::audit::record(
+        &state,
+        Some(user_id),
+        "auth.login",
+        Some(&ip),
+        user_agent,
+        serde_json::json!({ "method": "google" }),
+    )
+    .await;
     let cookie = session_cookie(&state.config.public_api_url, &cookie_token);
     let clear_binding = clear_oidc_binding_cookie(&state.config.public_api_url);
+    let legacy_binding_expired = legacy_oidc_binding_cookie_expired();
     let mut response = Redirect::to(&return_to).into_response();
-    for value in [cookie, clear_binding] {
+    for value in [cookie, clear_binding, legacy_binding_expired] {
         if let Ok(value) = header::HeaderValue::from_str(&value) {
             response.headers_mut().append(header::SET_COOKIE, value);
         }
@@ -365,7 +454,11 @@ pub async fn callback(
 
 async fn exchange_code(state: &AppState, code: &str, verifier: &str) -> ApiResult<String> {
     let client_id = state.config.google_client_id.clone().unwrap_or_default();
-    let client_secret = state.config.google_client_secret.clone().unwrap_or_default();
+    let client_secret = state
+        .config
+        .google_client_secret
+        .clone()
+        .unwrap_or_default();
     let form = [
         ("code", code),
         ("client_id", client_id.as_str()),
@@ -381,7 +474,13 @@ async fn exchange_code(state: &AppState, code: &str, verifier: &str) -> ApiResul
         .form(&form)
         .send()
         .await
-        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "google_unavailable", "Falha ao contatar o Google."))?;
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "google_unavailable",
+                "Falha ao contatar o Google.",
+            )
+        })?;
     if !response.status().is_success() {
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
@@ -421,7 +520,13 @@ async fn fetch_jwks(state: &AppState, force_refresh: bool) -> ApiResult<Vec<Goog
         .timeout(Duration::from_secs(10))
         .send()
         .await
-        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "google_jwks_unavailable", "JWKS do Google indisponível."))?;
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "google_jwks_unavailable",
+                "JWKS do Google indisponível.",
+            )
+        })?;
     if !response.status().is_success() {
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
@@ -500,8 +605,9 @@ async fn verify_id_token(
         keys = fetch_jwks(state, true).await?;
         jwk = keys.iter().find(|key| key.kid == kid).cloned();
     }
-    let jwk = jwk
-        .ok_or_else(|| ApiError::bad_request("google_token_invalid", "Chave do Google não encontrada."))?;
+    let jwk = jwk.ok_or_else(|| {
+        ApiError::bad_request("google_token_invalid", "Chave do Google não encontrada.")
+    })?;
     let decoding_key = DecodingKey::from_rsa_components(&jwk.n, &jwk.e).map_err(|_| {
         ApiError::bad_request("google_token_invalid", "Chave RSA do Google inválida.")
     })?;
@@ -522,17 +628,32 @@ async fn verify_id_token(
             "Emissor do token não confere.",
         ));
     }
-    if claims.exp.is_some_and(|exp| exp + 30 < Utc::now().timestamp()) {
-        return Err(ApiError::bad_request("google_token_invalid", "ID token expirado."));
+    if claims
+        .exp
+        .is_some_and(|exp| exp + 30 < Utc::now().timestamp())
+    {
+        return Err(ApiError::bad_request(
+            "google_token_invalid",
+            "ID token expirado.",
+        ));
     }
     if !audience_matches(&claims.aud, &client_id) {
-        return Err(ApiError::bad_request("google_token_invalid", "Audiência do token não confere."));
+        return Err(ApiError::bad_request(
+            "google_token_invalid",
+            "Audiência do token não confere.",
+        ));
     }
     if claims.nonce.as_deref() != Some(expected_nonce) {
-        return Err(ApiError::bad_request("google_token_invalid", "Nonce do Google não confere."));
+        return Err(ApiError::bad_request(
+            "google_token_invalid",
+            "Nonce do Google não confere.",
+        ));
     }
     if claims.sub.is_empty() || claims.email.is_empty() {
-        return Err(ApiError::bad_request("google_token_invalid", "Conta Google sem e-mail."));
+        return Err(ApiError::bad_request(
+            "google_token_invalid",
+            "Conta Google sem e-mail.",
+        ));
     }
     if claims.email_verified != Some(true) {
         return Err(ApiError::bad_request(
@@ -553,27 +674,43 @@ async fn upsert_google_user(state: &AppState, claims: &GoogleClaims) -> ApiResul
         .await
         .map_err(|error| ApiError::internal(format!("db: {error}")))?;
 
-    // 1. Existing identity wins.
-    let existing: Option<(Uuid,)> = sqlx::query_as(
-        "SELECT user_id FROM user_identities WHERE provider = 'google' AND subject_hash = $1",
+    // 1. Existing identity wins, but a disabled account must never sign in.
+    let existing: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT ui.user_id, u.status
+           FROM user_identities ui
+           JOIN users u ON u.id = ui.user_id
+          WHERE ui.provider = 'google' AND ui.subject_hash = $1",
     )
     .bind(&subject_hash)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|error| ApiError::internal(format!("db: {error}")))?;
-    if let Some((user_id,)) = existing {
+    if let Some((user_id, status)) = existing {
+        if status != "active" {
+            return Err(ApiError::forbidden(
+                "account_disabled",
+                "Esta conta está desativada.",
+            ));
+        }
         tx.commit().await.ok();
         return Ok(user_id);
     }
 
     // 2. Link to an existing local account only when its e-mail is verified.
-    let by_email: Option<(Uuid, Option<chrono::DateTime<Utc>>)> =
-        sqlx::query_as("SELECT id, email_verified_at FROM users WHERE email_hash = $1 FOR UPDATE")
-            .bind(&email_hash)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|error| ApiError::internal(format!("db: {error}")))?;
-    let user_id = if let Some((user_id, verified_at)) = by_email {
+    let by_email: Option<(Uuid, Option<chrono::DateTime<Utc>>, String)> = sqlx::query_as(
+        "SELECT id, email_verified_at, status FROM users WHERE email_hash = $1 FOR UPDATE",
+    )
+    .bind(&email_hash)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    let user_id = if let Some((user_id, verified_at, status)) = by_email {
+        if status != "active" {
+            return Err(ApiError::forbidden(
+                "account_disabled",
+                "Esta conta está desativada.",
+            ));
+        }
         if verified_at.is_none() {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
@@ -656,11 +793,45 @@ mod tests {
 
     #[test]
     fn return_to_only_accepts_relative_same_origin_paths() {
-        assert_eq!(safe_return_to("/oauth/authorize?client_id=x"), "/oauth/authorize?client_id=x");
+        assert_eq!(
+            safe_return_to("/oauth/authorize?client_id=x"),
+            "/oauth/authorize?client_id=x"
+        );
         assert_eq!(safe_return_to("https://evil.test"), "/");
         assert_eq!(safe_return_to("//evil.test"), "/");
         assert_eq!(safe_return_to("/\\evil"), "/");
         assert_eq!(safe_return_to(""), "/");
+    }
+
+    #[test]
+    fn return_to_for_web_accepts_relative_and_only_the_exact_site_origin() {
+        let web = "https://zylara.dev";
+        assert_eq!(
+            safe_return_to_for_web("/oauth/authorize?x=1", web),
+            "/oauth/authorize?x=1"
+        );
+        assert_eq!(
+            safe_return_to_for_web("https://zylara.dev/billing?checkout=success", web),
+            "https://zylara.dev/billing?checkout=success"
+        );
+        assert_eq!(
+            safe_return_to_for_web("https://zylara.dev", web),
+            "https://zylara.dev/"
+        );
+        for raw in [
+            "https://evil.test/billing",
+            "https://zylara.dev.evil.test/billing",
+            "https://user:pass@zylara.dev/billing",
+            "http://zylara.dev/billing",
+            "https://zylara.dev:8443/billing",
+            "javascript:alert(1)",
+            "//evil.test",
+            "/\\evil",
+            "https://zylara.dev/billing#frag",
+            "",
+        ] {
+            assert_eq!(safe_return_to_for_web(raw, web), "/", "raw={raw}");
+        }
     }
 
     #[test]

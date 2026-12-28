@@ -72,6 +72,20 @@ fn dev_crypto() -> Crypto {
     }
 }
 
+/// Separate keyring for production-validation tests; never used as a default.
+pub fn for_tests_production() -> Crypto {
+    let key: [u8; 32] = Sha256::digest(b"zylara-api production test encryption key v1").into();
+    let blind_key: [u8; 32] =
+        Sha256::digest(b"zylara-api production test blind index key v1").into();
+    let mut keys = HashMap::new();
+    keys.insert("prod-v1".to_string(), key);
+    Crypto {
+        keys,
+        active_key_id: "prod-v1".to_string(),
+        blind_key,
+    }
+}
+
 impl Crypto {
     /// Development/test keyring. Production configuration must provide real
     /// keys through the environment/secret manager.
@@ -131,6 +145,15 @@ impl Crypto {
         &self.active_key_id
     }
 
+    /// True when any key (or the blind index key) matches the deterministic
+    /// development keyring. Production validation refuses this keyring.
+    pub fn is_development_keyring(&self) -> bool {
+        let dev_key: [u8; 32] = Sha256::digest(b"zylara-api development encryption key v1").into();
+        let dev_blind: [u8; 32] =
+            Sha256::digest(b"zylara-api development blind index key v1").into();
+        self.blind_key == dev_blind || self.keys.values().any(|key| key == &dev_key)
+    }
+
     fn cipher_for(&self, key_id: &str) -> Result<Aes256Gcm> {
         let key = self
             .keys
@@ -188,7 +211,9 @@ impl Crypto {
                     aad: aad.as_bytes(),
                 },
             )
-            .map_err(|_| anyhow!("falha ao decifrar campo (chave/AAD incorretos ou dado corrompido)"))?;
+            .map_err(|_| {
+                anyhow!("falha ao decifrar campo (chave/AAD incorretos ou dado corrompido)")
+            })?;
         String::from_utf8(plaintext).context("campo decifrado não é UTF-8")
     }
 
@@ -273,7 +298,10 @@ impl Crypto {
     }
 
     pub fn encrypt_login_verifier(&self, state_hash: &str, verifier: &str) -> Result<String> {
-        self.encrypt(verifier, &format!("oauth_login_states:{state_hash}:code_verifier"))
+        self.encrypt(
+            verifier,
+            &format!("oauth_login_states:{state_hash}:code_verifier"),
+        )
     }
 
     pub fn decrypt_login_verifier(&self, state_hash: &str, encoded: &str) -> Result<String> {
@@ -292,7 +320,9 @@ mod tests {
     fn round_trips_and_rejects_wrong_aad_or_tampering() {
         let crypto = Crypto::for_tests();
         let user_id = Uuid::new_v4();
-        let encrypted = crypto.encrypt_user_email(user_id, "alice@example.com").unwrap();
+        let encrypted = crypto
+            .encrypt_user_email(user_id, "alice@example.com")
+            .unwrap();
         assert!(!encrypted.contains("alice"));
         assert_eq!(
             crypto.decrypt_user_email(user_id, &encrypted).unwrap(),

@@ -1,24 +1,40 @@
 {% extends "web/templates/base.html" %}
+{% block title %}Entrar — ZylaraAI{% endblock %}
 {% block content %}
-<h1>Entrar na sua conta</h1>
-<p>Use sua conta Google ou e-mail e senha para continuar.</p>
-{% if notice != "" %}<div class="notice">{{ notice }}</div>{% endif %}
-{% if error != "" %}<div class="error" role="alert">{{ error }}</div>{% endif %}
-{% if google_enabled %}
-<a class="button" href="{{ google_start_url }}">Continuar com Google</a>
-<p class="muted">ou entre com e-mail</p>
+<h1 id="auth-title">Entrar na sua conta</h1>
+<p class="lede">Use sua conta Google ou e-mail e senha para continuar.</p>
+{% if notice != "" %}
+<div class="alert alert-success" role="status">
+  <svg class="alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.4 2.4 2.4 4.6-5.2"/></svg>
+  <span>{{ notice }}</span>
+</div>
 {% endif %}
-<form method="post" action="/login">
+{% if error != "" %}
+<div class="alert alert-error" role="alert">
+  <svg class="alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><path d="M12 16.5h.01"/></svg>
+  <span>{{ error }}</span>
+</div>
+{% endif %}
+{% if google_enabled %}
+<a class="btn btn-primary" href="{{ google_start_url }}">Continuar com Google</a>
+<p class="divider">ou entre com e-mail</p>
+{% endif %}
+<form method="post" action="/login" class="form-stack">
   <input type="hidden" name="return_to" value="{{ return_to }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <label for="email">E-mail</label>
-  <input id="email" name="email" type="email" autocomplete="email" required value="{{ email }}">
-  <label for="password">Senha</label>
-  <input id="password" name="password" type="password" autocomplete="current-password" required>
-  <button type="submit" {% if google_enabled %}class="secondary"{% endif %}>Entrar com e-mail</button>
+  <div class="field">
+    <label class="field-label" for="email">E-mail</label>
+    <input class="input" id="email" name="email" type="email" autocomplete="email" inputmode="email" spellcheck="false" required value="{{ email }}">
+  </div>
+  <div class="field">
+    <label class="field-label" for="password">Senha</label>
+    <input class="input" id="password" name="password" type="password" autocomplete="current-password" required>
+  </div>
+  <button class="btn {% if google_enabled %}btn-secondary{% else %}btn-primary{% endif %}" type="submit">Entrar com e-mail</button>
 </form>
-<div class="links">
-  <a href="{{ signup_url }}">Criar uma conta</a>
-  <a href="{{ forgot_url }}">Esqueci minha senha</a>
+<div class="auth-links">
+  <a class="auth-link" href="{{ signup_url }}">Criar uma conta</a>
+  <span class="link-sep" aria-hidden="true">·</span>
+  <a class="auth-link" href="{{ forgot_url }}">Esqueci minha senha</a>
 </div>
 {% endblock %}

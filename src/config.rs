@@ -154,6 +154,8 @@ pub struct Config {
     pub upstream_keys: HashMap<String, String>,
     pub inference_rpm: u32,
     pub login_rpm: u32,
+    pub oauth_rpm: u32,
+    pub mutation_rpm: u32,
     pub streaming_idle_timeout_secs: u64,
     pub streaming_total_timeout_secs: u64,
     pub non_streaming_timeout_secs: u64,
@@ -217,7 +219,12 @@ fn env_i64(key: &str, default: i64) -> i64 {
 
 fn env_bool(key: &str, default: bool) -> bool {
     env_non_empty(key)
-        .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .map(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
         .unwrap_or(default)
 }
 
@@ -256,7 +263,30 @@ fn require_https(label: &str, raw: &str) -> Result<()> {
     if url.scheme() != "https" {
         bail!("{label} precisa usar https em produção: {raw}");
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("{label} não pode conter credenciais embutidas na URL");
+    }
     Ok(())
+}
+
+/// Public origins must be bare origins: no path other than `/`, query,
+/// fragment, userinfo or trailing slash noise.
+fn require_https_origin(label: &str, raw: &str) -> Result<()> {
+    require_https(label, raw)?;
+    let url = url::Url::parse(raw).with_context(|| format!("{label} não é uma URL válida"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("{label} não pode conter credenciais embutidas na URL");
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        bail!("{label} precisa ser apenas a origem (sem path, query ou fragmento): {raw}");
+    }
+    Ok(())
+}
+
+fn same_origin_str(left: &url::Url, right: &url::Url) -> bool {
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
 }
 
 fn parse_cidrs(raw: Option<String>) -> Result<Vec<IpNet>> {
@@ -264,7 +294,11 @@ fn parse_cidrs(raw: Option<String>) -> Result<Vec<IpNet>> {
     let Some(raw) = raw else {
         return Ok(cidrs);
     };
-    for part in raw.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+    for part in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
         let net: IpNet = part
             .parse()
             .with_context(|| format!("TRUSTED_PROXY_CIDRS inválido: `{part}`"))?;
@@ -273,11 +307,18 @@ fn parse_cidrs(raw: Option<String>) -> Result<Vec<IpNet>> {
     Ok(cidrs)
 }
 
-fn database_tls_mode(database_url: &str) -> Option<String> {
-    let url = url::Url::parse(database_url).ok()?;
-    url.query_pairs()
-        .find(|(key, _)| key == "sslmode")
+/// Requires exactly one `sslmode=verify-full` query parameter; duplicated or
+/// conflicting values are rejected so the effective driver mode cannot differ.
+fn database_uses_verify_full(database_url: &str) -> bool {
+    let Ok(url) = url::Url::parse(database_url) else {
+        return false;
+    };
+    let modes: Vec<String> = url
+        .query_pairs()
+        .filter(|(key, _)| key == "sslmode")
         .map(|(_, value)| value.to_string())
+        .collect();
+    modes.len() == 1 && modes[0] == "verify-full"
 }
 
 impl Config {
@@ -309,16 +350,16 @@ impl Config {
         );
         let stripe_success_url = env_or(
             "STRIPE_SUCCESS_URL",
-            &format!("{public_api_url}/billing/success?session_id={{CHECKOUT_SESSION_ID}}"),
+            &format!(
+                "{public_web_url}/billing?checkout=success&session_id={{CHECKOUT_SESSION_ID}}"
+            ),
         );
         let stripe_cancel_url = env_or(
             "STRIPE_CANCEL_URL",
-            &format!("{public_api_url}/billing/cancel"),
+            &format!("{public_web_url}/billing?checkout=cancel"),
         );
-        let stripe_portal_return_url = env_or(
-            "STRIPE_PORTAL_RETURN_URL",
-            &format!("{public_web_url}/"),
-        );
+        let stripe_portal_return_url =
+            env_or("STRIPE_PORTAL_RETURN_URL", &format!("{public_web_url}/"));
         let catalog_sync_hour = env_hour("CATALOG_SYNC_HOUR", DEFAULT_CATALOG_SYNC_HOUR)?;
         let price_sync_hour = env_hour("PRICE_SYNC_HOUR", DEFAULT_PRICE_SYNC_HOUR)?;
         let sync_tz = parse_sync_timezone(&env_or("SYNC_TIMEZONE", DEFAULT_SYNC_TIMEZONE))?;
@@ -342,16 +383,18 @@ impl Config {
         );
         let health_rpm = env_u32("HEALTH_RPM", 120);
 
+        let active_key_id_env = env_non_empty("DATA_ENCRYPTION_ACTIVE_KEY_ID");
+        if environment.is_production() && active_key_id_env.is_none() {
+            bail!("DATA_ENCRYPTION_ACTIVE_KEY_ID é obrigatório em produção");
+        }
         let crypto = match (
             env_non_empty("DATA_ENCRYPTION_KEYS"),
             env_non_empty("BLIND_INDEX_KEY"),
         ) {
-            (Some(keys_raw), Some(blind_raw)) => Crypto::from_env_strings(
-                &keys_raw,
-                env_non_empty("DATA_ENCRYPTION_ACTIVE_KEY_ID").as_deref(),
-                &blind_raw,
-            )
-            .context("configurando criptografia de campos")?,
+            (Some(keys_raw), Some(blind_raw)) => {
+                Crypto::from_env_strings(&keys_raw, active_key_id_env.as_deref(), &blind_raw)
+                    .context("configurando criptografia de campos")?
+            }
             _ if environment.is_production() => {
                 bail!("DATA_ENCRYPTION_KEYS e BLIND_INDEX_KEY são obrigatórios em produção")
             }
@@ -362,6 +405,9 @@ impl Config {
                 Crypto::development()
             }
         };
+        if environment.is_production() && crypto.is_development_keyring() {
+            bail!("o keyring de desenvolvimento não pode ser usado em produção");
+        }
 
         let config = Self {
             environment,
@@ -409,6 +455,8 @@ impl Config {
             upstream_keys,
             inference_rpm: env_u32("INFERENCE_RPM", 120),
             login_rpm: env_u32("LOGIN_RPM", 30),
+            oauth_rpm: env_u32("OAUTH_RPM", 60),
+            mutation_rpm: env_u32("MUTATION_RPM", 60),
             streaming_idle_timeout_secs: env_u64("STREAMING_IDLE_TIMEOUT_SECS", 120),
             streaming_total_timeout_secs: env_u64("STREAMING_TOTAL_TIMEOUT_SECS", 1800),
             non_streaming_timeout_secs: env_u64("NON_STREAMING_TIMEOUT_SECS", 120),
@@ -440,14 +488,33 @@ impl Config {
         if !self.is_production() {
             return Ok(());
         }
-        require_https("PUBLIC_API_URL", &self.public_api_url)?;
-        require_https("PUBLIC_WEB_URL", &self.public_web_url)?;
+        require_https_origin("PUBLIC_API_URL", &self.public_api_url)?;
+        require_https_origin("PUBLIC_WEB_URL", &self.public_web_url)?;
         require_https("GOOGLE_AUTH_URL", &self.google_auth_url)?;
         require_https("GOOGLE_TOKEN_URL", &self.google_token_url)?;
         require_https("GOOGLE_JWKS_URL", &self.google_jwks_url)?;
         require_https("GOOGLE_REDIRECT_URL", &self.google_redirect_url)?;
         require_https("STRIPE_API_URL", &self.stripe_api_url)?;
+        require_https("STRIPE_SUCCESS_URL", &self.stripe_success_url)?;
+        require_https("STRIPE_CANCEL_URL", &self.stripe_cancel_url)?;
+        require_https("STRIPE_PORTAL_RETURN_URL", &self.stripe_portal_return_url)?;
         require_https("MODELS_DEV_URL", &self.models_dev_url)?;
+        let api_url =
+            url::Url::parse(&self.public_api_url).with_context(|| "PUBLIC_API_URL inválida")?;
+        let google_redirect = url::Url::parse(&self.google_redirect_url)
+            .with_context(|| "GOOGLE_REDIRECT_URL inválida")?;
+        if !same_origin_str(&api_url, &google_redirect)
+            || google_redirect.path() != "/auth/google/callback"
+            || google_redirect.query().is_some()
+            || google_redirect.fragment().is_some()
+            || !google_redirect.username().is_empty()
+            || google_redirect.password().is_some()
+        {
+            bail!(
+                "GOOGLE_REDIRECT_URL precisa ser {}/auth/google/callback",
+                self.public_api_url
+            );
+        }
         for upstream in &self.upstreams {
             require_https(
                 &format!("upstream {}.base_url", upstream.id),
@@ -461,12 +528,21 @@ impl Config {
         if self.smtp_security == SmtpSecurity::None {
             bail!("SMTP_SECURITY precisa usar starttls ou tls em produção");
         }
-        match database_tls_mode(&self.database_url).as_deref() {
-            Some("verify-full") => {}
-            _ => bail!("DATABASE_URL precisa usar sslmode=verify-full em produção"),
+        if !database_uses_verify_full(&self.database_url) {
+            bail!("DATABASE_URL precisa usar exatamente um sslmode=verify-full em produção");
         }
         if self.database_url.contains("zylara_dev") {
             bail!("DATABASE_URL não pode usar as credenciais de desenvolvimento em produção");
+        }
+        if self.crypto.is_development_keyring() {
+            bail!("o keyring de desenvolvimento não pode ser usado em produção");
+        }
+        if self.login_rpm == 0
+            || self.inference_rpm == 0
+            || self.oauth_rpm == 0
+            || self.mutation_rpm == 0
+        {
+            bail!("LOGIN_RPM, INFERENCE_RPM, OAUTH_RPM e MUTATION_RPM precisam ser maiores que zero em produção");
         }
         if self.stripe_secret_key.is_some() && self.stripe_webhook_secret.is_none() {
             bail!("STRIPE_WEBHOOK_SECRET é obrigatório quando o Stripe está configurado");
@@ -483,6 +559,54 @@ impl Config {
 
     pub fn stripe_configured(&self) -> bool {
         self.stripe_secret_key.is_some()
+    }
+
+    /// Canonical origin of the public website (`PUBLIC_WEB_URL`), without a
+    /// trailing slash. Used for CORS, CSP `form-action` and post-login returns.
+    pub fn public_web_origin(&self) -> Option<String> {
+        let url = url::Url::parse(&self.public_web_url).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        Some(url.origin().ascii_serialization())
+    }
+
+    /// Origins allowed to call the JSON API with browser credentials. In
+    /// development only, the Vite dev server origins are also accepted.
+    pub fn allowed_origins(&self) -> Vec<String> {
+        let mut origins: Vec<String> = Vec::new();
+        let mut push = |raw: &str| {
+            let Ok(url) = url::Url::parse(raw.trim()) else {
+                return;
+            };
+            if !matches!(url.scheme(), "http" | "https") {
+                return;
+            }
+            let origin = url.origin().ascii_serialization();
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        };
+        push(&self.public_web_url);
+        push(&self.public_api_url);
+        if !self.is_production() {
+            push("http://localhost:5173");
+            push("http://127.0.0.1:5173");
+        }
+        origins
+    }
+
+    pub fn is_allowed_origin(&self, raw: &str) -> bool {
+        let Ok(url) = url::Url::parse(raw.trim()) else {
+            return false;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            return false;
+        }
+        let origin = url.origin().ascii_serialization();
+        self.allowed_origins()
+            .iter()
+            .any(|allowed| allowed == &origin)
     }
 
     pub fn upstream(&self, id: &str) -> Option<&UpstreamConfig> {
@@ -532,9 +656,9 @@ impl Config {
             stripe_webhook_secret: None,
             stripe_api_url: "https://api.stripe.com".into(),
             stripe_success_url: format!(
-                "{public_api_url}/billing/success?session_id={{CHECKOUT_SESSION_ID}}"
+                "{public_web_url}/billing?checkout=success&session_id={{CHECKOUT_SESSION_ID}}"
             ),
-            stripe_cancel_url: format!("{public_api_url}/billing/cancel"),
+            stripe_cancel_url: format!("{public_web_url}/billing?checkout=cancel"),
             stripe_portal_return_url: format!("{public_web_url}/"),
             stripe_automatic_tax: false,
             models_dev_url: crate::models::models_dev::DEFAULT_MODELS_DEV_URL.to_string(),
@@ -548,6 +672,8 @@ impl Config {
             upstream_keys,
             inference_rpm: 600,
             login_rpm: 300,
+            oauth_rpm: 600,
+            mutation_rpm: 600,
             streaming_idle_timeout_secs: 120,
             streaming_total_timeout_secs: 1800,
             non_streaming_timeout_secs: 120,
@@ -609,17 +735,20 @@ pub fn load_credit_packs(path: Option<&Path>) -> Result<(String, Vec<CreditPack>
     };
     let parsed: CreditPacksFile =
         serde_json::from_str(&raw).context("config/credit_packs.json inválido")?;
-    anyhow::ensure!(!parsed.packs.is_empty(), "nenhum pack de créditos configurado");
+    anyhow::ensure!(
+        !parsed.packs.is_empty(),
+        "nenhum pack de créditos configurado"
+    );
     let mut seen = std::collections::HashSet::new();
     for pack in &parsed.packs {
         anyhow::ensure!(!pack.id.trim().is_empty(), "pack sem id");
         anyhow::ensure!(seen.insert(pack.id.clone()), "pack duplicado: {}", pack.id);
-        anyhow::ensure!(pack.amount_cents > 0, "pack com valor inválido: {}", pack.id);
         anyhow::ensure!(
-            pack.credits_micro_usd > 0,
-            "pack sem créditos: {}",
+            pack.amount_cents > 0,
+            "pack com valor inválido: {}",
             pack.id
         );
+        anyhow::ensure!(pack.credits_micro_usd > 0, "pack sem créditos: {}", pack.id);
     }
     Ok((parsed.currency, parsed.packs))
 }
@@ -630,8 +759,7 @@ mod tests {
 
     #[test]
     fn embedded_credit_packs_are_valid() {
-        let (currency, packs) =
-            load_credit_packs(None).expect("embedded packs should parse");
+        let (currency, packs) = load_credit_packs(None).expect("embedded packs should parse");
         assert_eq!(currency, "usd");
         assert_eq!(packs.len(), 4);
         assert_eq!(packs[0].amount_cents, 1000);
@@ -642,7 +770,10 @@ mod tests {
     fn embedded_upstreams_are_valid() {
         let upstreams = load_upstreams(None).expect("embedded upstreams should parse");
         let ids: Vec<&str> = upstreams.iter().map(|u| u.id.as_str()).collect();
-        assert_eq!(ids, vec!["openai", "anthropic", "google", "deepseek", "moonshot"]);
+        assert_eq!(
+            ids,
+            vec!["openai", "anthropic", "google", "deepseek", "moonshot"]
+        );
         let buckets: Vec<&str> = upstreams.iter().map(|u| u.models_dev_provider()).collect();
         assert_eq!(
             buckets,
@@ -672,6 +803,37 @@ mod tests {
     }
 
     #[test]
+    fn allowed_origins_follow_public_urls_and_environment() {
+        let mut config = Config::for_tests(
+            "http://localhost:8080",
+            "postgres://user:pass@localhost:5432/db",
+            Vec::new(),
+            HashMap::new(),
+        );
+        assert_eq!(
+            config.public_web_origin().as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert!(config.is_allowed_origin("http://localhost:3000"));
+        assert!(config.is_allowed_origin("http://localhost:3000/"));
+        assert!(config.is_allowed_origin("http://localhost:8080"));
+        assert!(config.is_allowed_origin("http://localhost:5173"));
+        assert!(!config.is_allowed_origin("https://evil.test"));
+        assert!(!config.is_allowed_origin("http://localhost:3000.evil.test"));
+        assert!(!config.is_allowed_origin("null"));
+        config.environment = Environment::Production;
+        assert!(!config.is_allowed_origin("http://localhost:5173"));
+        assert!(config.is_allowed_origin("http://localhost:3000"));
+        assert_eq!(
+            config.allowed_origins(),
+            vec![
+                "http://localhost:3000".to_string(),
+                "http://localhost:8080".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn models_dev_provider_falls_back_to_the_upstream_id() {
         let mut upstream = load_upstreams(None).expect("embedded upstreams")[0].clone();
         upstream.models_dev_provider.clear();
@@ -684,7 +846,10 @@ mod tests {
 
     #[test]
     fn smtp_security_rejects_unknown_values_instead_of_disabling_tls() {
-        assert_eq!(parse_smtp_security("starttls").unwrap(), SmtpSecurity::StartTls);
+        assert_eq!(
+            parse_smtp_security("starttls").unwrap(),
+            SmtpSecurity::StartTls
+        );
         assert_eq!(parse_smtp_security("TLS").unwrap(), SmtpSecurity::Tls);
         assert_eq!(parse_smtp_security("none").unwrap(), SmtpSecurity::None);
         assert!(parse_smtp_security("startls").is_err());
@@ -703,11 +868,90 @@ mod tests {
         config.public_api_url = "https://api.zylara.dev".into();
         config.public_web_url = "https://zylara.dev".into();
         config.google_redirect_url = "https://api.zylara.dev/auth/google/callback".into();
+        config.stripe_success_url =
+            "https://zylara.dev/billing?checkout=success&session_id={CHECKOUT_SESSION_ID}".into();
+        config.stripe_cancel_url = "https://zylara.dev/billing?checkout=cancel".into();
+        config.stripe_portal_return_url = "https://zylara.dev/".into();
         config.smtp_security = SmtpSecurity::StartTls;
         config.database_url = "postgres://app:secret@db:5432/zylara?sslmode=verify-full".into();
+        config.crypto = crate::crypto::for_tests_production();
         assert!(config.validate().is_ok());
         config.stripe_secret_key = Some("sk_live_x".into());
-        assert!(config.validate().is_err(), "stripe sem webhook secret deve falhar");
+        assert!(
+            config.validate().is_err(),
+            "stripe sem webhook secret deve falhar"
+        );
+    }
+
+    #[test]
+    fn production_validation_rejects_ambiguous_urls_tls_and_dev_keys() {
+        let base = || {
+            let mut config = Config::for_tests(
+                "http://localhost:8080",
+                "postgres://user:pass@localhost:5432/db",
+                Vec::new(),
+                HashMap::new(),
+            );
+            config.environment = Environment::Production;
+            config.public_api_url = "https://api.zylara.dev".into();
+            config.public_web_url = "https://zylara.dev".into();
+            config.google_redirect_url = "https://api.zylara.dev/auth/google/callback".into();
+            config.stripe_success_url = "https://zylara.dev/billing?checkout=success".into();
+            config.stripe_cancel_url = "https://zylara.dev/billing?checkout=cancel".into();
+            config.stripe_portal_return_url = "https://zylara.dev/".into();
+            config.smtp_security = SmtpSecurity::StartTls;
+            config.database_url = "postgres://app:secret@db:5432/zylara?sslmode=verify-full".into();
+            config.crypto = crate::crypto::for_tests_production();
+            config
+        };
+        assert!(base().validate().is_ok());
+
+        let mut dup_ssl = base();
+        dup_ssl.database_url =
+            "postgres://app:secret@db:5432/zylara?sslmode=verify-full&sslmode=disable".into();
+        assert!(dup_ssl.validate().is_err(), "sslmode duplicado deve falhar");
+
+        let mut path_origin = base();
+        path_origin.public_web_url = "https://zylara.dev/app".into();
+        assert!(
+            path_origin.validate().is_err(),
+            "origem com path deve falhar"
+        );
+
+        let mut userinfo = base();
+        userinfo.models_dev_url = "https://user:pass@models.dev/api.json".into();
+        assert!(userinfo.validate().is_err(), "userinfo deve falhar");
+
+        let mut dev_keys = base();
+        dev_keys.crypto = Crypto::for_tests();
+        assert!(dev_keys.validate().is_err(), "keyring dev deve falhar");
+
+        let mut bad_redirect = base();
+        bad_redirect.google_redirect_url = "https://evil.test/auth/google/callback".into();
+        assert!(
+            bad_redirect.validate().is_err(),
+            "redirect Google externo deve falhar"
+        );
+
+        let mut zero_rpm = base();
+        zero_rpm.login_rpm = 0;
+        assert!(zero_rpm.validate().is_err(), "rate limit zero deve falhar");
+    }
+
+    #[test]
+    fn database_requires_single_verify_full_mode() {
+        assert!(database_uses_verify_full(
+            "postgres://u:p@db/z?sslmode=verify-full"
+        ));
+        assert!(!database_uses_verify_full(
+            "postgres://u:p@db/z?sslmode=require"
+        ));
+        assert!(!database_uses_verify_full(
+            "postgres://u:p@db/z?sslmode=verify-full&sslmode=disable"
+        ));
+        assert!(!database_uses_verify_full(
+            "postgres://u:p@db/z?sslmode=disable&sslmode=verify-full"
+        ));
     }
 
     #[test]

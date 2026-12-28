@@ -241,18 +241,14 @@ pub async fn healthz(State(state): State<AppState>) -> Response {
 
 async fn compute_health(state: &AppState) -> (StatusCode, Value) {
     let now = Utc::now();
-    let snapshot = match tokio::time::timeout(
-        HEALTH_DB_TIMEOUT,
-        collect_db_checks(&state.pool, now),
-    )
-    .await
-    {
-        Ok(snapshot) => snapshot,
-        Err(_) => {
-            tracing::warn!("healthcheck do banco excedeu o tempo limite");
-            unavailable_snapshot(Some(&state.pool))
-        }
-    };
+    let snapshot =
+        match tokio::time::timeout(HEALTH_DB_TIMEOUT, collect_db_checks(&state.pool, now)).await {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                tracing::warn!("healthcheck do banco excedeu o tempo limite");
+                unavailable_snapshot(Some(&state.pool))
+            }
+        };
     let cleanup = cleanup_health(&state.health, now);
     let inference = InferenceHealth {
         status: "ok",
@@ -645,7 +641,10 @@ mod tests {
         let mut missing_db = checks();
         missing_db.database.status = "unavailable";
         assert_eq!(compute_overall(&missing_db), "degraded");
-        assert_eq!(http_status_for(&missing_db), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            http_status_for(&missing_db),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
 
         let mut pending_migration = checks();
         pending_migration.migrations.status = "pending";
@@ -679,11 +678,7 @@ mod tests {
     #[test]
     fn sync_job_status_detects_failed_stale_and_never() {
         let now = Utc::now();
-        let fresh = build_job_health(
-            Some(&("ok".to_string(), Some(now))),
-            Some(now),
-            now,
-        );
+        let fresh = build_job_health(Some(&("ok".to_string(), Some(now))), Some(now), now);
         assert_eq!(fresh.status, "ok");
 
         let failed = build_job_health(
@@ -694,20 +689,13 @@ mod tests {
         assert_eq!(failed.status, "failed");
 
         let old = now - ChronoDuration::hours(SYNC_STALE_HOURS + 1);
-        let stale = build_job_health(
-            Some(&("ok".to_string(), Some(old))),
-            Some(old),
-            now,
-        );
+        let stale = build_job_health(Some(&("ok".to_string(), Some(old))), Some(old), now);
         assert_eq!(stale.status, "stale");
 
         let never = build_job_health(None, None, now);
         assert_eq!(never.status, "never");
 
-        assert_eq!(
-            aggregate_sync_status(&fresh, &failed),
-            "degraded"
-        );
+        assert_eq!(aggregate_sync_status(&fresh, &failed), "degraded");
         assert_eq!(aggregate_sync_status(&never, &never), "never");
         assert_eq!(aggregate_sync_status(&fresh, &never), "ok");
     }

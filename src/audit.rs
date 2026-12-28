@@ -1,10 +1,11 @@
 //! Security audit trail. IP and User-Agent are stored only as keyed hashes;
 //! metadata must never contain credentials, tokens or prompt content.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::logging::sanitize::finalize_metadata;
 use crate::state::AppState;
 
 pub async fn record(
@@ -15,10 +16,19 @@ pub async fn record(
     user_agent: Option<&str>,
     metadata: Value,
 ) {
+    let metadata = match metadata {
+        Value::Object(map) => finalize_metadata(map),
+        _ => finalize_metadata(Map::new()),
+    };
     let ip_hash = ip.map(|value| state.config.crypto.ip_hash(value));
     let user_agent_hash = user_agent
         .filter(|value| !value.trim().is_empty())
-        .map(|value| state.config.crypto.blind_index("audit-user-agent", &value.chars().take(512).collect::<String>()));
+        .map(|value| {
+            state.config.crypto.blind_index(
+                "audit-user-agent",
+                &value.chars().take(512).collect::<String>(),
+            )
+        });
     if let Err(error) = record_with_pool(
         &state.pool,
         user_id,

@@ -1,11 +1,21 @@
 {% extends "web/templates/base.html" %}
+{% block title %}Autorizar Zylara Desktop — ZylaraAI{% endblock %}
+{% block eyebrow %}Acesso ao aplicativo{% endblock %}
 {% block content %}
-<h1>Autorizar Zylara Desktop</h1>
-<p>Conectado como <strong>{{ account }}</strong>. O aplicativo Zylara solicita acesso à sua conta ZylaraAI:</p>
-<ul>
-  {% for scope in scopes %}<li>{{ scope }}</li>{% endfor %}
+<div class="status-tile is-accent" aria-hidden="true">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.4 2.8 8.1 7 10 4.2-1.9 7-5.6 7-10V6l-7-3Z"/><path d="m9 12 2.2 2.2L15.5 10"/></svg>
+</div>
+<h1 id="auth-title">Autorizar Zylara Desktop</h1>
+<p class="lede">Conectado como <strong class="account-email">{{ account }}</strong>. O aplicativo Zylara solicita acesso à sua conta ZylaraAI:</p>
+<ul class="scope-list" aria-label="Permissões solicitadas">
+  {% for scope in scopes %}
+  <li class="scope-item">
+    <svg class="scope-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.5 4.2 4.2L19 7"/></svg>
+    <code class="scope-code">{{ scope }}</code>
+  </li>
+  {% endfor %}
 </ul>
-<form method="post" action="/oauth/authorize">
+<form method="post" action="/oauth/authorize" class="form-stack">
   <input type="hidden" name="client_id" value="{{ client_id }}">
   <input type="hidden" name="redirect_uri" value="{{ redirect_uri }}">
   <input type="hidden" name="response_type" value="{{ response_type }}">
@@ -14,7 +24,7 @@
   <input type="hidden" name="code_challenge" value="{{ code_challenge }}">
   <input type="hidden" name="code_challenge_method" value="{{ code_challenge_method }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <button type="submit">Autorizar acesso</button>
+  <button class="btn btn-primary" type="submit">Autorizar acesso</button>
 </form>
-<p class="muted">Ao autorizar, você será redirecionado de volta ao aplicativo. Você pode revogar o acesso depois em Configurações → ZylaraAI.</p>
+<p class="fine-print">Ao autorizar, você será redirecionado de volta ao aplicativo. Você pode revogar o acesso depois em Configurações → ZylaraAI.</p>
 {% endblock %}

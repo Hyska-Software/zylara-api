@@ -1,13 +1,23 @@
 {% extends "web/templates/base.html" %}
+{% block title %}Recuperar senha — ZylaraAI{% endblock %}
 {% block content %}
-<h1>Recuperar senha</h1>
-<p>Informe seu e-mail e enviaremos um link para redefinir a senha.</p>
-{% if error != "" %}<div class="error" role="alert">{{ error }}</div>{% endif %}
-<form method="post" action="/forgot-password">
+<h1 id="auth-title">Recuperar senha</h1>
+<p class="lede">Informe seu e-mail e enviaremos um link para redefinir a senha.</p>
+{% if error != "" %}
+<div class="alert alert-error" role="alert">
+  <svg class="alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><path d="M12 16.5h.01"/></svg>
+  <span>{{ error }}</span>
+</div>
+{% endif %}
+<form method="post" action="/forgot-password" class="form-stack">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <label for="email">E-mail</label>
-  <input id="email" name="email" type="email" autocomplete="email" required>
-  <button type="submit">Enviar link</button>
+  <div class="field">
+    <label class="field-label" for="email">E-mail</label>
+    <input class="input" id="email" name="email" type="email" autocomplete="email" inputmode="email" spellcheck="false" required>
+  </div>
+  <button class="btn btn-primary" type="submit">Enviar link</button>
 </form>
-<div class="links"><a href="/login">Voltar ao login</a></div>
+<div class="auth-links">
+  <a class="auth-link" href="/login">Voltar ao login</a>
+</div>
 {% endblock %}

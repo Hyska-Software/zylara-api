@@ -151,7 +151,11 @@ impl ApiError {
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{} [{}]: {}", self.status, self.code, self.message)
+        write!(
+            formatter,
+            "{} [{}]: {}",
+            self.status, self.code, self.message
+        )
     }
 }
 

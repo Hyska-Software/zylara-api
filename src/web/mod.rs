@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use askama::Template;
 use axum::extract::{ConnectInfo, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::Form;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -22,12 +22,13 @@ use serde::Deserialize;
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::auth::google::safe_return_to;
+use crate::auth::google::safe_return_to_for_web;
 use crate::auth::password::{
     dummy_hash, hash_password, validate_password, verify_password, MAX_PASSWORD_LEN,
 };
 use crate::auth::session::{
-    clear_session_cookie, create_browser_session, csrf_cookie, csrf_cookie_from_headers,
+    clear_csrf_cookie, clear_session_cookie, create_browser_session, csrf_cookie,
+    csrf_cookie_from_headers, legacy_csrf_cookie_expired, legacy_session_cookie_expired,
     resolve_browser_session, revoke_browser_session, session_cookie, verify_csrf_double_submit,
 };
 use crate::auth::tokens::random_token;
@@ -36,6 +37,7 @@ use crate::client_ip::resolve_client_ip;
 use crate::state::AppState;
 
 pub const BASE_CSS: &str = include_str!("templates/base.css");
+pub const MARK_SVG: &str = include_str!("assets/zylara-mark.svg");
 
 fn encode(value: &str) -> String {
     percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
@@ -65,7 +67,11 @@ fn render<T: Template>(template: &T) -> Response {
         Ok(html) => Html(html).into_response(),
         Err(error) => {
             tracing::error!(error = %error, "falha ao renderizar página");
-            (StatusCode::INTERNAL_SERVER_ERROR, "Erro interno. Tente novamente.").into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Erro interno. Tente novamente.",
+            )
+                .into_response()
         }
     }
 }
@@ -75,7 +81,11 @@ fn render_status<T: Template>(status: StatusCode, template: &T) -> Response {
         Ok(html) => (status, Html(html)).into_response(),
         Err(error) => {
             tracing::error!(error = %error, "falha ao renderizar página");
-            (StatusCode::INTERNAL_SERVER_ERROR, "Erro interno. Tente novamente.").into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Erro interno. Tente novamente.",
+            )
+                .into_response()
         }
     }
 }
@@ -97,12 +107,12 @@ fn message_page_link(
     )
 }
 
-fn keep_return_to(raw: &str) -> String {
+fn keep_return_to(state: &AppState, raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         String::new()
     } else {
-        safe_return_to(trimmed)
+        safe_return_to_for_web(trimmed, &state.config.public_web_url)
     }
 }
 
@@ -116,7 +126,10 @@ fn google_start(return_to: &str) -> String {
 
 fn notice_text(code: &str) -> String {
     match code {
-        "verify" => "Se os dados estiverem corretos, enviamos um link de verificação para o seu e-mail.".into(),
+        "verify" => {
+            "Se os dados estiverem corretos, enviamos um link de verificação para o seu e-mail."
+                .into()
+        }
         "verified" => "E-mail verificado com sucesso. Agora você pode entrar.".into(),
         "reset" => "Senha redefinida com sucesso. Entre com a nova senha.".into(),
         "welcome" => "Login concluído. Sua conta ZylaraAI está conectada.".into(),
@@ -152,12 +165,18 @@ fn csrf_for_page(state: &AppState, headers: &HeaderMap) -> (String, Option<Strin
     }
 }
 
-fn origin_allowed(state: &AppState, headers: &HeaderMap) -> bool {
-    if let Some(site) = headers
+/// Strict same-origin check for browser form/logout POSTs.
+///
+/// Requires either an `Origin` equal to `PUBLIC_API_URL` or an explicit
+/// `Sec-Fetch-Site: same-origin|none`. A request with both headers missing is
+/// rejected instead of silently accepted.
+pub(crate) fn origin_allowed(state: &AppState, headers: &HeaderMap) -> bool {
+    let sec_fetch = headers
         .get("sec-fetch-site")
         .and_then(|value| value.to_str().ok())
-    {
-        if !matches!(site.trim(), "same-origin" | "none") {
+        .map(str::trim);
+    if let Some(site) = sec_fetch {
+        if !matches!(site, "same-origin" | "none") {
             return false;
         }
     }
@@ -173,9 +192,11 @@ fn origin_allowed(state: &AppState, headers: &HeaderMap) -> bool {
         };
         return origin_url.scheme() == base_url.scheme()
             && origin_url.host_str() == base_url.host_str()
-            && origin_url.port_or_known_default() == base_url.port_or_known_default();
+            && origin_url.port_or_known_default() == base_url.port_or_known_default()
+            && origin_url.username().is_empty()
+            && origin_url.password().is_none();
     }
-    true
+    sec_fetch.is_some()
 }
 
 fn csrf_valid(state: &AppState, headers: &HeaderMap, provided: &str) -> bool {
@@ -193,13 +214,25 @@ fn csrf_failure() -> Response {
     )
 }
 
+fn too_many_requests() -> Response {
+    let mut response = message_page(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Muitas tentativas",
+        "Aguarde alguns minutos antes de tentar novamente.",
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("300"));
+    response
+}
+
 async fn rate_limit_ok(
     state: &AppState,
     key: &str,
     limit: u32,
     window: Duration,
 ) -> Result<bool, ()> {
-    crate::rate_limit::check_shared(&state.pool, key, limit, window)
+    crate::rate_limit::check_shared(&state.pool, &state.config.crypto, key, limit, window)
         .await
         .map_err(|error| {
             tracing::error!(error = %error, "falha no rate limit");
@@ -207,11 +240,7 @@ async fn rate_limit_ok(
 }
 
 async fn hash_password_limited(state: &AppState, password: &str) -> Result<String, ()> {
-    let _permit = state
-        .password_semaphore
-        .acquire()
-        .await
-        .map_err(|_| ())?;
+    let _permit = state.password_semaphore.acquire().await.map_err(|_| ())?;
     let password = password.to_string();
     match tokio::task::spawn_blocking(move || hash_password(&password)).await {
         Ok(Ok(hash)) => Ok(hash),
@@ -293,6 +322,18 @@ pub async fn web_css() -> Response {
         .into_response()
 }
 
+/// `GET /assets/zylara-mark.svg` — marca oficial sem estilos inline (CSP-safe).
+pub async fn web_mark_svg() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        MARK_SVG,
+    )
+        .into_response()
+}
+
 /// `GET /` — minimal landing page.
 pub async fn root(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match resolve_browser_session(&state, &headers).await {
@@ -311,7 +352,7 @@ pub async fn login_page(
     headers: HeaderMap,
     Query(query): Query<ReturnToQuery>,
 ) -> Response {
-    let return_to = keep_return_to(&query.return_to);
+    let return_to = keep_return_to(&state, &query.return_to);
     let (csrf, cookie) = csrf_for_page(&state, &headers);
     attach_cookie(
         render(&login_page_data(
@@ -388,7 +429,7 @@ pub async fn login_submit(
     if !csrf_valid(&state, &headers, &form.csrf) {
         return csrf_failure();
     }
-    let return_to = keep_return_to(&form.return_to);
+    let return_to = keep_return_to(&state, &form.return_to);
     let email = form.email.trim().to_ascii_lowercase();
     let (csrf, cookie) = csrf_for_page(&state, &headers);
     let ip = resolve_client_ip(&headers, peer, &state.config.trusted_proxy_cidrs);
@@ -396,20 +437,14 @@ pub async fn login_submit(
     let window = Duration::from_secs(300);
     for (key, limit) in [
         (format!("login:ip:{ip}"), state.config.login_rpm),
-        (format!("login:email:{email_bucket}"), state.config.login_rpm),
+        (
+            format!("login:email:{email_bucket}"),
+            state.config.login_rpm,
+        ),
     ] {
         match rate_limit_ok(&state, &key, limit, window).await {
             Ok(true) => {}
-            Ok(false) => {
-                return attach_cookie(
-                    message_page(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "Muitas tentativas",
-                        "Aguarde alguns minutos antes de tentar novamente.",
-                    ),
-                    cookie,
-                );
-            }
+            Ok(false) => return attach_cookie(too_many_requests(), cookie),
             Err(()) => {
                 return attach_cookie(
                     message_page(
@@ -436,11 +471,9 @@ pub async fn login_submit(
     } else {
         verify_password_limited(&state, &verify_hash, &form.password).await
     };
-    let account_ok = user.as_ref().is_some_and(|row| {
-        row.active
-            && row.email_verified
-            && row.password_hash.is_some()
-    });
+    let account_ok = user
+        .as_ref()
+        .is_some_and(|row| row.active && row.email_verified && row.password_hash.is_some());
     let Some(user) = user else {
         // Equalize the response with a real hash verification above.
         return attach_cookie(
@@ -477,6 +510,11 @@ pub async fn login_submit(
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok());
+    // Rotate any browser session already present on this request before
+    // minting the new cookie (prevents stale/shared-device sessions).
+    if let Ok(Some((_, old_token))) = resolve_browser_session(&state, &headers).await {
+        let _ = revoke_browser_session(&state, &old_token).await;
+    }
     let token = match create_browser_session(&state, user.id, user_agent).await {
         Ok(token) => token,
         Err(_) => {
@@ -505,7 +543,10 @@ pub async fn login_submit(
     )
     .await;
     let session = session_cookie(&state.config.public_api_url, &token);
-    redirect_with_cookies(&destination, vec![session, csrf_cookie(&state.config.public_api_url, &csrf)])
+    redirect_with_cookies(
+        &destination,
+        vec![session, csrf_cookie(&state.config.public_api_url, &csrf)],
+    )
 }
 
 /// `GET /signup`.
@@ -514,17 +555,10 @@ pub async fn signup_page(
     headers: HeaderMap,
     Query(query): Query<ReturnToQuery>,
 ) -> Response {
-    let return_to = keep_return_to(&query.return_to);
+    let return_to = keep_return_to(&state, &query.return_to);
     let (csrf, cookie) = csrf_for_page(&state, &headers);
     attach_cookie(
-        render(&signup_page_data(
-            &state,
-            &return_to,
-            "",
-            "",
-            "",
-            &csrf,
-        )),
+        render(&signup_page_data(&state, &return_to, "", "", "", &csrf)),
         cookie,
     )
 }
@@ -575,7 +609,7 @@ pub async fn signup_submit(
     if !csrf_valid(&state, &headers, &form.csrf) {
         return csrf_failure();
     }
-    let return_to = keep_return_to(&form.return_to);
+    let return_to = keep_return_to(&state, &form.return_to);
     let name = form.name.trim().chars().take(120).collect::<String>();
     let email = form.email.trim().to_ascii_lowercase();
     let (csrf, cookie) = csrf_for_page(&state, &headers);
@@ -589,16 +623,7 @@ pub async fn signup_submit(
     .await
     {
         Ok(true) => {}
-        Ok(false) => {
-            return attach_cookie(
-                message_page(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "Muitas tentativas",
-                    "Aguarde alguns minutos antes de tentar novamente.",
-                ),
-                cookie,
-            );
-        }
+        Ok(false) => return attach_cookie(too_many_requests(), cookie),
         Err(()) => {
             return attach_cookie(
                 message_page(
@@ -810,6 +835,7 @@ pub struct VerifyForm {
 /// `POST /verify-email` — consumes the one-time token.
 pub async fn verify_submit(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Form(form): Form<VerifyForm>,
 ) -> Response {
@@ -823,6 +849,24 @@ pub async fn verify_submit(
             "Link inválido",
             "Token de verificação ausente.",
         );
+    }
+    let ip = resolve_client_ip(&headers, peer, &state.config.trusted_proxy_cidrs);
+    let token_bucket = state.config.crypto.blind_index("verify-token", &token);
+    for (key, limit) in [
+        (format!("verify:ip:{ip}"), state.config.login_rpm),
+        (format!("verify:token:{token_bucket}"), 10),
+    ] {
+        match rate_limit_ok(&state, &key, limit, Duration::from_secs(300)).await {
+            Ok(true) => {}
+            Ok(false) => return too_many_requests(),
+            Err(()) => {
+                return message_page(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Indisponível",
+                    "Tente novamente em instantes.",
+                );
+            }
+        }
     }
     let hash = sha256_hex(&token);
     let result: Result<Option<Uuid>, sqlx::Error> = async {
@@ -888,25 +932,53 @@ pub async fn verify_submit(
     }
 }
 
-/// `POST /logout`.
-pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !origin_allowed(&state, &headers) {
+/// `POST /logout` — revokes the browser session and clears all cookie names.
+pub async fn logout(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !crate::auth::web_write_allowed(&state, &headers) {
         return message_page(
             StatusCode::FORBIDDEN,
             "Requisição inválida",
-            "Origem não permitida.",
+            "Origem ou token CSRF inválido.",
         );
     }
-    if let Ok(Some((_, token))) = resolve_browser_session(&state, &headers).await {
+    let ip = resolve_client_ip(&headers, peer, &state.config.trusted_proxy_cidrs);
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok());
+    let mut user_id = None;
+    if let Ok(Some((resolved_user_id, token))) = resolve_browser_session(&state, &headers).await {
+        user_id = Some(resolved_user_id);
         let _ = revoke_browser_session(&state, &token).await;
     }
-    redirect_with_cookies(
+    if let Some(user_id) = user_id {
+        crate::audit::record(
+            &state,
+            Some(user_id),
+            "auth.logout",
+            Some(&ip),
+            user_agent,
+            serde_json::json!({ "method": "password" }),
+        )
+        .await;
+    }
+    let mut response = redirect_with_cookies(
         "/login",
         vec![
             clear_session_cookie(&state.config.public_api_url),
-            crate::auth::session::clear_csrf_cookie(&state.config.public_api_url),
+            clear_csrf_cookie(&state.config.public_api_url),
+            legacy_session_cookie_expired(),
+            legacy_csrf_cookie_expired(),
         ],
-    )
+    );
+    response.headers_mut().insert(
+        HeaderName::from_static("clear-site-data"),
+        HeaderValue::from_static("\"cache\", \"cookies\", \"storage\""),
+    );
+    response
 }
 
 /// `GET /forgot-password`.
@@ -949,13 +1021,7 @@ pub async fn forgot_submit(
     ] {
         match rate_limit_ok(&state, &key, limit, window).await {
             Ok(true) => {}
-            Ok(false) => {
-                return message_page(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "Muitas tentativas",
-                    "Aguarde alguns minutos antes de tentar novamente.",
-                );
-            }
+            Ok(false) => return too_many_requests(),
             Err(()) => {
                 return message_page(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -996,13 +1062,18 @@ pub async fn forgot_submit(
             let body = format!(
                 "Olá,\n\nRecebemos um pedido para redefinir sua senha ZylaraAI:\n{link}\n\nO link expira em 1 hora. Se não foi você, ignore este e-mail.\n"
             );
-            if let Err(error) = state
-                .mailer
-                .send(&email, "Redefinir senha — ZylaraAI", body)
-                .await
-            {
-                tracing::error!(error = %error, "falha ao enviar e-mail de reset");
-            }
+            // SMTP is slow and can fail independently; sending asynchronously
+            // avoids turning response time into an account-existence oracle.
+            let mailer = state.mailer.clone();
+            let recipient = email.clone();
+            tokio::spawn(async move {
+                if let Err(error) = mailer
+                    .send(&recipient, "Redefinir senha — ZylaraAI", body)
+                    .await
+                {
+                    tracing::error!(error = %error, "falha ao enviar e-mail de reset");
+                }
+            });
         }
     }
     message_page_link(
@@ -1046,6 +1117,7 @@ pub struct ResetForm {
 /// `POST /reset-password`.
 pub async fn reset_submit(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Form(form): Form<ResetForm>,
 ) -> Response {
@@ -1064,11 +1136,52 @@ pub async fn reset_submit(
             },
         )
     };
+    let ip = resolve_client_ip(&headers, peer, &state.config.trusted_proxy_cidrs);
+    let token_bucket = state.config.crypto.blind_index("reset-token", &token);
+    for (key, limit) in [
+        (format!("reset:ip:{ip}"), state.config.login_rpm),
+        (format!("reset:token:{token_bucket}"), 10),
+    ] {
+        match rate_limit_ok(&state, &key, limit, Duration::from_secs(300)).await {
+            Ok(true) => {}
+            Ok(false) => return too_many_requests(),
+            Err(()) => {
+                return message_page(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Indisponível",
+                    "Tente novamente em instantes.",
+                );
+            }
+        }
+    }
     if form.password != form.confirm {
         return render_error("As senhas não conferem.", StatusCode::BAD_REQUEST);
     }
     if let Err(message) = validate_password(&form.password) {
         return render_error(message, StatusCode::BAD_REQUEST);
+    }
+    let hash = sha256_hex(&token);
+    // Reject invalid/expired tokens before paying the Argon2 cost, so a flood
+    // of bogus reset tokens cannot pin the password hashing semaphore.
+    match sqlx::query_as::<_, (Uuid,)>(
+        "SELECT user_id FROM email_tokens
+          WHERE token_hash = $1 AND kind = 'reset' AND used_at IS NULL AND expires_at > now()
+          LIMIT 1",
+    )
+    .bind(&hash)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) => return render_error("Link inválido ou expirado.", StatusCode::BAD_REQUEST),
+        Err(error) => {
+            tracing::error!(error = %error, "falha ao validar token de reset");
+            return message_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Erro",
+                "Não foi possível redefinir a senha agora.",
+            );
+        }
     }
     let password_hash = match hash_password_limited(&state, &form.password).await {
         Ok(hash) => hash,
@@ -1080,7 +1193,6 @@ pub async fn reset_submit(
             );
         }
     };
-    let hash = sha256_hex(&token);
     let result: Result<Option<Uuid>, sqlx::Error> = async {
         let mut tx = state.pool.begin().await?;
         let row = sqlx::query(
@@ -1200,4 +1312,41 @@ pub async fn billing_cancel() -> Response {
 #[allow(dead_code)]
 pub fn _pkce_available() -> bool {
     new_pkce().is_ok()
+}
+
+#[cfg(test)]
+mod design_tests {
+    use super::{BASE_CSS, MARK_SVG};
+
+    #[test]
+    fn auth_pages_track_site_dark_design_tokens() {
+        for token in [
+            "--background: #17171a;",
+            "--surface-raised: #1e1e22;",
+            "--foreground: #ececf1;",
+            "--accent: #8b7bff;",
+            "--accent-foreground: #121016;",
+            "--danger: #f87171;",
+            "--radius-2xl: 1rem;",
+        ] {
+            assert!(BASE_CSS.contains(token), "token ausente: {token}");
+        }
+        assert!(
+            !BASE_CSS.contains("prefers-color-scheme"),
+            "tema claro/escuro automático foi aposentado no site"
+        );
+        assert!(BASE_CSS.contains(".btn-primary"));
+        assert!(BASE_CSS.contains(".input:focus-visible"));
+    }
+
+    #[test]
+    fn brand_mark_asset_is_csp_safe() {
+        assert!(MARK_SVG.contains("viewBox=\"-400 -400 6025 6025\""));
+        assert!(MARK_SVG.contains("fill=\"#5e34fb\""));
+        assert!(MARK_SVG.contains("fill=\"#eadffc\""));
+        assert!(
+            !MARK_SVG.contains("style="),
+            "SVG com estilo inline seria bloqueado pela CSP"
+        );
+    }
 }

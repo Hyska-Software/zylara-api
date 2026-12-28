@@ -1,0 +1,124 @@
+# Produção: Caddy (TLS 1.3 com X25519MLKEM768) -> zylara-api -> Postgres com TLS.
+# Uso no servidor: docker compose -f docker-compose.prod.yml up -d --build
+# Pré-requisitos: `.env` ao lado deste arquivo (ver .env.production.example) e os
+# certificados do Postgres em deploy/production/certs (make-pg-certs.sh).
+# Runbook completo em deploy/production/README.md.
+
+name: zylara-api-prod
+
+services:
+  caddy:
+    image: caddy:2.11-alpine
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+      - caddy_logs:/var/log/caddy
+    networks:
+      zylara:
+        ipv4_address: 172.30.0.2
+
+  api:
+    build:
+      context: .
+      target: runtime
+    image: zylara-api:prod
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      APP_ENV: production
+      API_BIND_ADDR: 0.0.0.0:8080
+      PUBLIC_API_URL: https://api.zylara.dev
+      # Origem canônica do LuminaSite (zylara.dev redireciona 308 para www).
+      PUBLIC_WEB_URL: https://www.zylara.dev
+      TRUSTED_PROXY_CIDRS: 172.30.0.2/32
+      DATABASE_URL: "postgres://zylara:${POSTGRES_PASSWORD:?defina POSTGRES_PASSWORD no .env}@db:5432/zylara?sslmode=verify-full&sslrootcert=/app/certs/db-ca.crt"
+    volumes:
+      - ./deploy/production/certs/ca.crt:/app/certs/db-ca.crt:ro
+    expose:
+      - "8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks:
+      zylara:
+        ipv4_address: 172.30.0.3
+
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    environment:
+      POSTGRES_USER: zylara
+      POSTGRES_DB: zylara
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?defina POSTGRES_PASSWORD no .env}
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/etc/postgresql/certs/server.crt
+      - -c
+      - ssl_key_file=/etc/postgresql/certs/server.key
+      - -c
+      - ssl_ca_file=/etc/postgresql/certs/ca.crt
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+      - -c
+      - password_encryption=scram-sha-256
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/production/certs/server.crt:/etc/postgresql/certs/server.crt:ro
+      - ./deploy/production/certs/server.key:/etc/postgresql/certs/server.key:ro
+      - ./deploy/production/certs/ca.crt:/etc/postgresql/certs/ca.crt:ro
+      - ./deploy/production/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zylara -d zylara"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      zylara:
+        ipv4_address: 172.30.0.4
+
+networks:
+  zylara:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:
+  caddy_logs:
