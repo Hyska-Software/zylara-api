@@ -38,6 +38,7 @@ use crate::state::AppState;
 
 pub const BASE_CSS: &str = include_str!("templates/base.css");
 pub const MARK_SVG: &str = include_str!("assets/zylara-mark.svg");
+pub const GOOGLE_G_SVG: &str = include_str!("assets/google-g.svg");
 
 fn encode(value: &str) -> String {
     percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
@@ -330,6 +331,18 @@ pub async fn web_mark_svg() -> Response {
             (header::CACHE_CONTROL, "public, max-age=86400"),
         ],
         MARK_SVG,
+    )
+        .into_response()
+}
+
+/// `GET /assets/google-g.svg` — marca "G" do Google usada no botão de login.
+pub async fn web_google_g_svg() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        GOOGLE_G_SVG,
     )
         .into_response()
 }
@@ -1316,7 +1329,7 @@ pub fn _pkce_available() -> bool {
 
 #[cfg(test)]
 mod design_tests {
-    use super::{BASE_CSS, MARK_SVG};
+    use super::{BASE_CSS, GOOGLE_G_SVG, MARK_SVG};
 
     #[test]
     fn auth_pages_track_site_dark_design_tokens() {
@@ -1336,6 +1349,8 @@ mod design_tests {
             "tema claro/escuro automático foi aposentado no site"
         );
         assert!(BASE_CSS.contains(".btn-primary"));
+        assert!(BASE_CSS.contains(".btn-google"));
+        assert!(BASE_CSS.contains(".btn-icon"));
         assert!(BASE_CSS.contains(".input:focus-visible"));
     }
 
@@ -1346,6 +1361,21 @@ mod design_tests {
         assert!(MARK_SVG.contains("fill=\"#eadffc\""));
         assert!(
             !MARK_SVG.contains("style="),
+            "SVG com estilo inline seria bloqueado pela CSP"
+        );
+    }
+
+    #[test]
+    fn google_g_asset_is_csp_safe() {
+        assert!(GOOGLE_G_SVG.contains("viewBox=\"0 0 48 48\""));
+        for color in ["#FFC107", "#FF3D00", "#4CAF50", "#1976D2"] {
+            assert!(
+                GOOGLE_G_SVG.contains(color),
+                "cor da marca Google ausente: {color}"
+            );
+        }
+        assert!(
+            !GOOGLE_G_SVG.contains("style="),
             "SVG com estilo inline seria bloqueado pela CSP"
         );
     }

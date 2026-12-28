@@ -2245,6 +2245,17 @@ async fn security_headers_and_static_stylesheet_are_present() {
     let svg = String::from_utf8_lossy(&body);
     assert!(svg.contains("viewBox=\"-400 -400 6025 6025\""));
     assert!(!svg.contains("style="));
+
+    let (status, headers, body) = send(&env.app, get_request("/assets/google-g.svg", &[])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .starts_with("image/svg+xml"));
+    let google_svg = String::from_utf8_lossy(&body);
+    assert!(google_svg.contains("viewBox=\"0 0 48 48\""));
+    assert!(!google_svg.contains("style="));
 }
 
 #[tokio::test]

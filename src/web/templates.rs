@@ -122,7 +122,7 @@ mod tests {
             "título sem âncora de acessibilidade"
         );
         assert!(
-            html.contains("href=\"/assets/web.css?v=2\""),
+            html.contains("href=\"/assets/web.css?v=3\""),
             "stylesheet sem versão"
         );
         assert!(
@@ -160,6 +160,13 @@ mod tests {
         assert!(html.contains("class=\"alert alert-success\" role=\"status\""));
         assert!(html.contains("class=\"alert alert-error\" role=\"alert\""));
         assert!(html.contains("btn-secondary\" type=\"submit\">Entrar com e-mail"));
+        assert!(html.contains(
+            "<a class=\"btn btn-google\" href=\"/auth/google/start\"><img class=\"btn-icon\" src=\"/assets/google-g.svg\" width=\"18\" height=\"18\" alt=\"\">Continuar com Google</a>"
+        ));
+        assert!(
+            !html.contains("btn-primary\" href=\"/auth/google/start\""),
+            "botão do Google não usa mais o acento roxo"
+        );
 
         let signup = SignupTemplate {
             name: "Ana".into(),
@@ -176,6 +183,21 @@ mod tests {
         assert!(html.contains("name=\"csrf\" value=\"csrf-signup\""));
         assert!(html.contains("btn-primary\" type=\"submit\">Criar conta com e-mail"));
         assert!(html.contains("for=\"password\">Senha</label>"));
+
+        let signup_google = SignupTemplate {
+            name: String::new(),
+            email: String::new(),
+            error: String::new(),
+            return_to: String::new(),
+            csrf: "csrf-signup".into(),
+            google_enabled: true,
+            google_start_url: "/auth/google/start".into(),
+            login_url: "/login".into(),
+        };
+        let html = signup_google.render().expect("signup google render");
+        assert!(html.contains("class=\"btn btn-google\" href=\"/auth/google/start\""));
+        assert!(html.contains("src=\"/assets/google-g.svg\""));
+        assert!(html.contains("btn-secondary\" type=\"submit\">Criar conta com e-mail"));
     }
 
     #[test]

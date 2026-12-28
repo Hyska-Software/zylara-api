@@ -249,6 +249,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(web::root))
         .route("/assets/web.css", get(web::web_css))
         .route("/assets/zylara-mark.svg", get(web::web_mark_svg))
+        .route("/assets/google-g.svg", get(web::web_google_g_svg))
         .route("/signup", get(web::signup_page).post(web::signup_submit))
         .route("/login", get(web::login_page).post(web::login_submit))
         .route("/logout", post(web::logout))
