@@ -31,7 +31,7 @@ api_key_env = "ANTHROPIC_API_KEY"
 
 [[upstreams]]
 id = "google"
-enabled = false
+enabled = true
 protocol = "google"
 base_url = "https://generativelanguage.googleapis.com/v1beta"
 models_url = "https://generativelanguage.googleapis.com/v1beta/models"

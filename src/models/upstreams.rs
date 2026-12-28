@@ -397,6 +397,31 @@ fn has_dated_suffix(id: &str) -> bool {
         && day.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Versão mínima do Gemini exposta pelo gateway (inclusive): somente
+/// modelos Gemini 4 ou mais recentes entram no catálogo do ZylaraAI.
+const GOOGLE_MIN_GEMINI_VERSION: u32 = 4;
+
+/// Extrai o major de ids `gemini-<major>[...]` (`gemini-4-argon` → 4,
+/// `gemini-5.1-flash` → 5). Retorna `None` para ids sem versão numérica
+/// (`gemini-flash-latest`, `gemini-helium`, `gemma-*`).
+fn google_gemini_version(lower_id: &str) -> Option<u32> {
+    let rest = lower_id.strip_prefix("gemini-")?;
+    let major_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if major_len == 0 {
+        return None;
+    }
+    let major: u32 = rest[..major_len].parse().ok()?;
+    let tail = &rest[major_len..];
+    if !(tail.is_empty() || tail.starts_with('-') || tail.starts_with('.')) {
+        return None;
+    }
+    Some(major)
+}
+
+/// Codinomes da geração Gemini 4+ sem número no id (`gemini-helium`,
+/// lançado depois do Gemini 4 Neon).
+const GOOGLE_GEMINI_CODENAMES: &[&str] = &["gemini-helium"];
+
 fn is_chat_model(upstream: &str, id: &str) -> bool {
     let lower = id.to_ascii_lowercase();
     let excluded = [
@@ -425,6 +450,11 @@ fn is_chat_model(upstream: &str, id: &str) -> bool {
             !has_dated_suffix(&lower)
                 && openai_gpt_version(&lower)
                     .is_some_and(|version| version >= OPENAI_MIN_GPT_VERSION)
+        }
+        "google" => {
+            GOOGLE_GEMINI_CODENAMES.contains(&lower.as_str())
+                || google_gemini_version(&lower)
+                    .is_some_and(|version| version >= GOOGLE_MIN_GEMINI_VERSION)
         }
         "deepseek" => lower.contains("deepseek"),
         "moonshot" => {
@@ -669,8 +699,7 @@ fn parse_google(document: &Value) -> Vec<Candidate> {
         if !methods.is_empty() && !methods.iter().any(|method| *method == "generateContent") {
             continue;
         }
-        let lower = id.to_ascii_lowercase();
-        if lower.contains("embed") {
+        if !is_chat_model("google", id) {
             continue;
         }
         candidates.push(Candidate {
@@ -1006,5 +1035,54 @@ mod tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].id, "gemini-4-argon");
         assert_eq!(candidates[0].context_window, Some(1_048_576));
+    }
+
+    #[test]
+    fn google_gemini_version_parses_major_version() {
+        assert_eq!(google_gemini_version("gemini-4-argon"), Some(4));
+        assert_eq!(google_gemini_version("gemini-4.5-flash"), Some(4));
+        assert_eq!(google_gemini_version("gemini-5-pro"), Some(5));
+        assert_eq!(google_gemini_version("gemini-3.8-flash"), Some(3));
+        assert_eq!(google_gemini_version("gemini-2.5-pro"), Some(2));
+        assert_eq!(google_gemini_version("gemini-helium"), None);
+        assert_eq!(google_gemini_version("gemini-flash-latest"), None);
+        assert_eq!(google_gemini_version("gemma-4-31b-it"), None);
+    }
+
+    #[test]
+    fn google_only_keeps_gemini_4_and_newer_chat_models() {
+        let document = json!({
+            "models": [
+                { "name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-flash-latest", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-3-pro-image-preview", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemma-4-31b-it", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-nano-banana-3", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-4-argon", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-4-carbon", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-4-flash-image-preview", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-4-helium", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-4-hydrogen", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-4-neon", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-4-live", "supportedGenerationMethods": ["bidiGenerateContent"] },
+                { "name": "models/gemini-5-flash", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/gemini-helium", "supportedGenerationMethods": ["generateContent"] }
+            ]
+        });
+        let candidates = parse_google(&document);
+        let ids: Vec<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "gemini-4-argon",
+                "gemini-4-carbon",
+                "gemini-4-helium",
+                "gemini-4-hydrogen",
+                "gemini-4-neon",
+                "gemini-5-flash",
+                "gemini-helium"
+            ]
+        );
     }
 }

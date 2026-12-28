@@ -793,7 +793,7 @@ mod tests {
             vec!["openai", "anthropic", "google", "deepseek", "moonshotai"]
         );
         let enabled: Vec<bool> = upstreams.iter().map(|u| u.enabled).collect();
-        assert_eq!(enabled, vec![true, true, false, true, false]);
+        assert_eq!(enabled, vec![true, true, true, true, false]);
     }
 
     #[test]

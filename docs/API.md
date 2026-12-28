@@ -114,7 +114,7 @@ Retorna apenas modelos habilitados com preço sincronizado:
 ```
 Cada modelo só aceita os protocolos listados em `protocols`. O id público é o id retornado pela API; o gateway mapeia para `upstream_model` internamente. Se o catálogo nunca foi sincronizado → `503 {"error":{"code":"catalog_not_ready",…}}`.
 
-Provedores upstream podem ser desativados em `config/upstreams.toml` (`enabled = false`; por padrão `google` e `moonshot` estão desativados). Os modelos já sincronizados desses provedores continuam em `GET /v1/models`, porém com `status: "disabled"` (os clientes devem exibi-los como desativados e impedir a seleção). O sync de catálogo e de preços ignora provedores desativados.
+Provedores upstream podem ser desativados em `config/upstreams.toml` (`enabled = false`; por padrão `moonshot` está desativado). Os modelos já sincronizados desses provedores continuam em `GET /v1/models`, porém com `status: "disabled"` (os clientes devem exibi-los como desativados e impedir a seleção). O sync de catálogo e de preços ignora provedores desativados. No upstream `openai` só entram modelos GPT 5.5 ou mais recentes; no `google`, só Gemini 4 ou mais recentes (aliases datados e modelos de imagem/áudio ficam de fora).
 
 A lista de modelos (disponibilidade) vem da API oficial de modelos de cada upstream; preços e capacidades vêm do catálogo público **models.dev** — o mesmo usado pelo app para os provedores — com fallback para `cost`/`pricing` inline da resposta oficial. Um modelo só aparece quando tem preço resolvido.
 
