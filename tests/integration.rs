@@ -645,7 +645,13 @@ async fn bootstrap_user(env: &TestEnv, email: &str) -> UserSession {
                 ("code_challenge_method", "S256"),
                 ("csrf", &csrf),
             ],
-            &[("cookie", &cookie)],
+            // Chrome sends `Origin: null` on same-origin POSTs under
+            // `Referrer-Policy: no-referrer`; Fetch Metadata stays same-origin.
+            &[
+                ("cookie", &cookie),
+                ("origin", "null"),
+                ("sec-fetch-site", "same-origin"),
+            ],
         ),
     )
     .await;

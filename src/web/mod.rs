@@ -170,8 +170,14 @@ fn csrf_for_page(state: &AppState, headers: &HeaderMap) -> (String, Option<Strin
 ///
 /// Requires either an `Origin` equal to `PUBLIC_API_URL` or an explicit
 /// `Sec-Fetch-Site: same-origin|none`. A request with both headers missing is
-/// rejected instead of silently accepted.
+/// rejected instead of silently accepted. `Origin: null` is accepted only with
+/// Fetch Metadata `same-origin|none`: Chrome emits it on same-origin form POSTs
+/// from pages served with `Referrer-Policy: no-referrer` (all API HTML pages).
 pub(crate) fn origin_allowed(state: &AppState, headers: &HeaderMap) -> bool {
+    origin_allowed_for(&state.config.public_api_url, headers)
+}
+
+fn origin_allowed_for(public_api_url: &str, headers: &HeaderMap) -> bool {
     let sec_fetch = headers
         .get("sec-fetch-site")
         .and_then(|value| value.to_str().ok())
@@ -181,23 +187,27 @@ pub(crate) fn origin_allowed(state: &AppState, headers: &HeaderMap) -> bool {
             return false;
         }
     }
-    if let Some(origin) = headers
+    let origin = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
-    {
-        let (Ok(origin_url), Ok(base_url)) = (
-            url::Url::parse(origin),
-            url::Url::parse(&state.config.public_api_url),
-        ) else {
-            return false;
-        };
-        return origin_url.scheme() == base_url.scheme()
-            && origin_url.host_str() == base_url.host_str()
-            && origin_url.port_or_known_default() == base_url.port_or_known_default()
-            && origin_url.username().is_empty()
-            && origin_url.password().is_none();
+        .map(str::trim);
+    match origin {
+        Some(value) if !value.is_empty() && !value.eq_ignore_ascii_case("null") => {
+            let (Ok(origin_url), Ok(base_url)) =
+                (url::Url::parse(value), url::Url::parse(public_api_url))
+            else {
+                return false;
+            };
+            origin_url.scheme() == base_url.scheme()
+                && origin_url.host_str() == base_url.host_str()
+                && origin_url.port_or_known_default() == base_url.port_or_known_default()
+                && origin_url.username().is_empty()
+                && origin_url.password().is_none()
+        }
+        // Opaque/missing Origin: only Fetch Metadata proves the browser context.
+        // The caller still validates the CSRF token derived from the session.
+        _ => matches!(sec_fetch, Some("same-origin" | "none")),
     }
-    sec_fetch.is_some()
 }
 
 fn csrf_valid(state: &AppState, headers: &HeaderMap, provided: &str) -> bool {
@@ -1378,5 +1388,70 @@ mod design_tests {
             !GOOGLE_G_SVG.contains("style="),
             "SVG com estilo inline seria bloqueado pela CSP"
         );
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::origin_allowed_for;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, HeaderValue::from_static(value));
+        }
+        map
+    }
+
+    #[test]
+    fn accepts_same_origin_and_null_origin_with_same_origin_fetch_metadata() {
+        let base = "https://api.zylara.dev";
+        assert!(origin_allowed_for(
+            base,
+            &headers(&[("origin", "https://api.zylara.dev")])
+        ));
+        assert!(origin_allowed_for(
+            base,
+            &headers(&[("sec-fetch-site", "same-origin")])
+        ));
+        assert!(origin_allowed_for(
+            base,
+            &headers(&[("sec-fetch-site", "none")])
+        ));
+        assert!(origin_allowed_for(
+            base,
+            &headers(&[("origin", "null"), ("sec-fetch-site", "same-origin")])
+        ));
+        assert!(origin_allowed_for(
+            base,
+            &headers(&[("origin", "null"), ("sec-fetch-site", "none")])
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_cross_site_and_opaque_origin_without_fetch_metadata() {
+        let base = "https://api.zylara.dev";
+        assert!(!origin_allowed_for(base, &HeaderMap::new()));
+        assert!(!origin_allowed_for(
+            base,
+            &headers(&[("origin", "https://evil.example")])
+        ));
+        assert!(!origin_allowed_for(base, &headers(&[("origin", "null")])));
+        assert!(!origin_allowed_for(
+            base,
+            &headers(&[("origin", "null"), ("sec-fetch-site", "cross-site")])
+        ));
+        assert!(!origin_allowed_for(
+            base,
+            &headers(&[("origin", "null"), ("sec-fetch-site", "same-site")])
+        ));
+        assert!(!origin_allowed_for(
+            base,
+            &headers(&[
+                ("origin", "https://evil.example"),
+                ("sec-fetch-site", "same-origin"),
+            ])
+        ));
     }
 }
