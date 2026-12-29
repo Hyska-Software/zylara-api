@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use sqlx::Row;
 use uuid::Uuid;
 
+use crate::admin::roles::AdminRole;
 use crate::auth::session::cookie_from_headers;
 use crate::auth::tokens::random_token;
 use crate::error::{ApiError, ApiResult};
@@ -140,6 +141,7 @@ pub fn admin_write_allowed(state: &AppState, headers: &HeaderMap, session_token:
 pub struct AdminView {
     pub id: Uuid,
     pub label: String,
+    pub role: AdminRole,
     pub created_at: DateTime<Utc>,
     pub last_login_at: Option<DateTime<Utc>>,
 }
@@ -283,7 +285,7 @@ pub async fn resolve_admin_session(
          )
          SELECT u.id, u.admin_id, u.reauth_at, u.created_at, u.last_seen_at,
                 u.idle_expires_at, u.absolute_expires_at,
-                a.label, a.created_at AS admin_created_at, a.last_login_at
+                a.label, a.role, a.created_at AS admin_created_at, a.last_login_at
            FROM updated u
            JOIN admin_users a ON a.id = u.admin_id",
     )
@@ -295,10 +297,13 @@ pub async fn resolve_admin_session(
     let Some(row) = row else {
         return Ok(None);
     };
+    let role_raw: String = row.get("role");
+    let role = AdminRole::parse(&role_raw).ok_or_else(admin_role_forbidden)?;
     let auth = AdminAuth {
         admin: AdminView {
             id: row.get("admin_id"),
             label: row.get("label"),
+            role,
             created_at: row.get("admin_created_at"),
             last_login_at: row.get("last_login_at"),
         },
@@ -320,6 +325,13 @@ fn admin_session_invalid() -> ApiError {
     )
 }
 
+fn admin_role_forbidden() -> ApiError {
+    ApiError::forbidden(
+        "admin_role_forbidden",
+        "Seu papel administrativo não permite esta ação.",
+    )
+}
+
 pub async fn require_admin_read(state: &AppState, headers: &HeaderMap) -> ApiResult<AdminAuth> {
     resolve_admin_session(state, headers)
         .await?
@@ -327,6 +339,9 @@ pub async fn require_admin_read(state: &AppState, headers: &HeaderMap) -> ApiRes
         .ok_or_else(admin_session_invalid)
 }
 
+/// Verifies cookie + Origin/CSRF only. Self-service auth endpoints
+/// (`reauth`, `logout`, revoking one's own session) must remain usable by every
+/// authenticated role, including `read_only`.
 pub async fn require_admin_write_with_token(
     state: &AppState,
     headers: &HeaderMap,
@@ -344,9 +359,38 @@ pub async fn require_admin_write_with_token(
 }
 
 pub async fn require_admin_write(state: &AppState, headers: &HeaderMap) -> ApiResult<AdminAuth> {
-    require_admin_write_with_token(state, headers)
+    let auth = require_admin_write_with_token(state, headers)
         .await
-        .map(|(auth, _)| auth)
+        .map(|(auth, _)| auth)?;
+    if !auth.admin.role.can_write() {
+        return Err(admin_role_forbidden());
+    }
+    Ok(auth)
+}
+
+/// Owner-only read routes (operator management).
+pub async fn require_admin_read_owner(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> ApiResult<AdminAuth> {
+    let auth = require_admin_read(state, headers).await?;
+    if !auth.admin.role.is_owner() {
+        return Err(admin_role_forbidden());
+    }
+    Ok(auth)
+}
+
+/// Owner-only mutations (operator management, provider keys, credits, quota,
+/// user deletion). Enforces cookie + Origin/CSRF + live `owner` role.
+pub async fn require_admin_write_owner(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> ApiResult<AdminAuth> {
+    let auth = require_admin_write(state, headers).await?;
+    if !auth.admin.role.is_owner() {
+        return Err(admin_role_forbidden());
+    }
+    Ok(auth)
 }
 
 pub fn require_recent_reauth(state: &AppState, auth: &AdminAuth) -> ApiResult<()> {

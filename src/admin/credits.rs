@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::account::handlers::validate_limit;
 use crate::admin::audit::{self, AdminAudit};
 use crate::admin::session::{
-    admin_mutation_allowed, require_admin_read, require_admin_write, require_recent_reauth,
+    admin_mutation_allowed, require_admin_read, require_admin_write_owner, require_recent_reauth,
 };
 use crate::admin::{normalize_reason, resolve_client_ip, user_agent};
 use crate::credits::ledger::{apply_admin_adjustment_tx, list_ledger, AdminAdjustmentError};
@@ -108,7 +108,7 @@ pub async fn adjust_credits(
     Path(user_id): Path<Uuid>,
     Json(request): Json<AdjustCreditsRequest>,
 ) -> ApiResult<Json<Value>> {
-    let auth = require_admin_write(&state, &headers).await?;
+    let auth = require_admin_write_owner(&state, &headers).await?;
     require_recent_reauth(&state, &auth)?;
     admin_mutation_allowed(&state, auth.admin.id).await?;
 
@@ -233,7 +233,7 @@ pub async fn update_quota(
     Path(user_id): Path<Uuid>,
     Json(patch): Json<AdminQuotaPatch>,
 ) -> ApiResult<Json<Value>> {
-    let auth = require_admin_write(&state, &headers).await?;
+    let auth = require_admin_write_owner(&state, &headers).await?;
     admin_mutation_allowed(&state, auth.admin.id).await?;
     let monthly_limit = validate_limit("monthlyLimitMicros", patch.monthly_limit_micros)?;
     let low_balance = validate_limit(

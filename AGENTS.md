@@ -13,7 +13,7 @@ Guia operacional para agentes de código que trabalham neste repositório. Leia 
 - billing com Stripe Checkout, webhooks assinados/idempotentes, refunds e disputes;
 - catálogo de modelos e preços sincronizado das APIs oficiais dos provedores + `models.dev`;
 - gateway de inferência nos protocolos nativos `openai-chat`, `openai-responses`, `anthropic` e `google`, com tee de uso, hold e liquidação;
-- console administrativo privado (`/v1/admin/*`) com autenticação por duas chaves (K1 + TOTP), auditoria, monitoramento/alertas e métricas de desempenho do host;
+- console administrativo privado (`/v1/admin/*`) com autenticação por duas chaves (K1 + TOTP), RBAC (`owner`/`operator`/`read_only`), auditoria, monitoramento/alertas e métricas de desempenho do host;
 - healthcheck público (`/healthz`), logs estruturados sanitizados (`active_logs`) e cabeçalhos de segurança em todas as respostas.
 
 **Stack:** Rust 1.89, edition 2021, Axum 0.8, SQLx 0.8, PostgreSQL 17, Tokio, reqwest/rustls (`aws_lc_rs` com TLS pós-quântico `X25519MLKEM768`), Askama (páginas HTML mínimas), lettre (SMTP). O binário da API **não termina TLS**; em produção quem termina é o Caddy.
@@ -78,7 +78,7 @@ cargo run --bin sync-models
 cargo run --bin zylara-api -- --sync-models-only
 
 # Console administrativo (CLI no servidor):
-cargo run --bin admin -- bootstrap --label "Owner"
+cargo run --bin admin -- bootstrap --label "Owner"   # opcional: --role owner|operator|read_only
 cargo run --bin admin -- list
 cargo run --bin admin -- rotate <admin-id>
 cargo run --bin admin -- revoke <admin-id>
@@ -159,7 +159,7 @@ Campos compartilhados: `pool: PgPool`, `http: reqwest::Client`, `config: Arc<Con
 | `src/inference/` | `router.rs` (entrada dos 4 protocolos), `proxy.rs` (pass-through, streaming, tee de uso, liquidação), `usage_parse.rs` (parsers SSE/JSON e estimativas), `upstream.rs` (URL, headers, limites de saída) |
 | `src/background.rs` | Coordenador de liderança por advisory lock Postgres: somente o líder roda sync, monitoramento e métricas do host; cleanup é idempotente em todas as instâncias |
 | `src/upstream_keys.rs` | Pool gerenciado de chaves dos provedores: importação idempotente das chaves de ambiente, criptografia em repouso, cache de 5 s, rodízio, cooldown e failover |
-| `src/admin/` | console privado: `auth.rs`, `totp.rs`, `keys.rs`, `session.rs`, `overview.rs`, `users.rs`, `credits.rs`, `api_keys.rs`, `models.rs`, `providers.rs` (chaves de provedores), `audit.rs`, `monitoring.rs`, `performance.rs` |
+| `src/admin/` | console privado: `auth.rs`, `totp.rs`, `keys.rs`, `session.rs`, `roles.rs` (RBAC/locks de owners), `overview.rs`, `users.rs`, `credits.rs`, `api_keys.rs`, `models.rs`, `providers.rs` (chaves de provedores), `operators.rs` (owner-only), `audit.rs`, `monitoring.rs`, `performance.rs` |
 | `src/audit.rs` | trilhas de auditoria admin append-only (`admin_audit_log`), metadados sanitizados |
 | `src/monitoring.rs` | motor de alertas (8 regras), persistência, notificações opcionais, loop de 60 s |
 | `src/host_metrics.rs` | parser do node_exporter (formato Prometheus), derivação de CPU%/taxas, coleta periódica, retenção |
@@ -247,7 +247,7 @@ Estas regras **não são negociáveis**; qualquer código novo deve preservá-la
 | Catálogo | `upstream_models`, `model_prices`, `model_sync_runs`, `upstream_api_keys` (segredos cifrados, fingerprint HMAC, status/cooldown) |
 | Uso/inferência | `api_keys`, `usage_records` (tokens, cache, `cost_micro_usd`, `latency_ms`, `ttft_ms`, `price_snapshot`, `usage_estimated`, `http_status`, `error_code`) |
 | Operação/logs | `active_logs` |
-| Admin | `admin_users`, `admin_sessions`, `admin_audit_log`, `upstream_admin_state` |
+| Admin | `admin_users` (inclui `role` `owner`/`operator`/`read_only`, default `owner`), `admin_sessions`, `admin_audit_log`, `upstream_admin_state` |
 | Monitoramento | `monitoring_alert_state`, `monitoring_evaluation`, `monitoring_host_samples` |
 
 ### Práticas de dados
@@ -329,7 +329,7 @@ Toda configuração entra por `Config::from_env` (`src/config.rs`); adicione nov
 
 - **Logs:** `tracing` com dois destinos — console sanitizado e `active_logs` em lote com fila limitada, retry curto e flush no shutdown. Use `tracing::{error,warn,info,debug}` com campos estruturados; **não** use `println!` no servidor (somente CLIs `admin`/`sync-models`/`backfill-encryption`). Nunca logue segredos/PII/corpo.
 - `x-request-id` é gerado pelo servidor e devolvido em toda resposta; o access log registra método, path sem query, route, status, latência, ator (`user_id`/`api_key_id`), `error_code`, `upstream`, `model_id` e metadados de uso. IP/User-Agent só como hash.
-- **Admin UI:** o painel `/admin/monitoring` usa `GET /v1/admin/monitoring?range=24h|7d`, `POST …/evaluate` e `POST …/alerts/{rule_key}/acknowledge`. O painel `/admin/performance` usa `GET /v1/admin/performance?range=1h|24h|7d` (buckets de 60 s/15 min/1 h; 60/96/168 pontos), que combina `monitoring_host_samples` + `active_logs` + `usage_records`. O painel `/admin/providers` usa `GET/POST/PATCH/DELETE /v1/admin/providers*` para o pool de chaves de provedores (segredos cifrados, nunca devolvidos após o cadastro; mutações exigem reautenticação e geram auditoria). Todos são `no-store` e `noindex` no site; o frontend vive no `LuminaSite`.
+- **Admin UI:** o painel `/admin/monitoring` usa `GET /v1/admin/monitoring?range=24h|7d`, `POST …/evaluate` e `POST …/alerts/{rule_key}/acknowledge`. O painel `/admin/performance` usa `GET /v1/admin/performance?range=1h|24h|7d` (buckets de 60 s/15 min/1 h; 60/96/168 pontos), que combina `monitoring_host_samples` + `active_logs` + `usage_records`. O painel `/admin/providers` usa `GET/POST/PATCH/DELETE /v1/admin/providers*` para o pool de chaves de provedores (segredos cifrados, nunca devolvidos após o cadastro; mutações owner-only exigem reautenticação e geram auditoria). O painel `/admin/operators` (owner-only) usa `/v1/admin/operators*` para criar/alterar papel/revogar sessões/revogar operadores; `AdminView.role` é relido do banco em toda requisição via `resolve_admin_session`; `require_admin_write` exige operator+ e `require_admin_write_owner` exige owner; `require_admin_write_with_token` (só CSRF) fica restrito ao autoatendimento de `auth`. Todos são `no-store` e `noindex` no site; o frontend vive no `LuminaSite`.
 - **Métricas do host em produção:** `docker-compose.prod.yml` sobe `prom/node-exporter:v1.8.2` na rede interna `zylara` (`172.30.0.5:9100`, sem portas publicadas), com `/proc`, `/sys` e `/` somente leitura. A API é apontada para `HOST_METRICS_URL=http://172.30.0.5:9100/metrics`. O parser lê apenas métricas agregadas (CPU, load, memória, swap, filesystem raiz, disco, rede, boot time); não armazene hostname/IP/labels.
 - **Runbook e backup:** `deploy/production/README.md` (stack, TLS do Postgres via `make-pg-certs.sh`, backup com `backup.sh`, OAuth Google, operação). Não coloque credenciais em docs, tickets ou logs.
 

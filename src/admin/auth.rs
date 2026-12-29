@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::admin::audit::{self, AdminAudit};
 use crate::admin::keys::{self, parse_access_key};
+use crate::admin::roles::AdminRole;
 use crate::admin::session::{
     self, admin_mutation_allowed, admin_origin_allowed, admin_session_cookie,
     clear_admin_session_cookie, create_admin_session, legacy_admin_cookie_expired, refresh_reauth,
@@ -333,16 +334,25 @@ fn clear_admin_browser_state(response: &mut Response, state: &AppState) {
 }
 
 async fn load_admin_view(state: &AppState, admin_id: Uuid) -> ApiResult<AdminView> {
-    let row =
-        sqlx::query("SELECT id, label, created_at, last_login_at FROM admin_users WHERE id = $1")
-            .bind(admin_id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|error| ApiError::internal(format!("db: {error}")))?
-            .ok_or_else(|| ApiError::internal("admin autenticado não encontrado"))?;
+    let row = sqlx::query(
+        "SELECT id, label, role, created_at, last_login_at FROM admin_users WHERE id = $1",
+    )
+    .bind(admin_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(format!("db: {error}")))?
+    .ok_or_else(|| ApiError::internal("admin autenticado não encontrado"))?;
+    let role_raw: String = row.get("role");
+    let role = AdminRole::parse(&role_raw).ok_or_else(|| {
+        ApiError::forbidden(
+            "admin_role_forbidden",
+            "Papel administrativo inválido; acesso recusado.",
+        )
+    })?;
     Ok(AdminView {
         id: row.get("id"),
         label: row.get("label"),
+        role,
         created_at: row.get("created_at"),
         last_login_at: row.get("last_login_at"),
     })

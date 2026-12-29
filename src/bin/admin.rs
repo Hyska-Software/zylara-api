@@ -1,7 +1,8 @@
 //! Operator CLI for the private admin console.
 //!
 //! Commands:
-//!   admin bootstrap --label <label>   create an admin and print the only bundle
+//!   admin bootstrap --label <label> [--role owner|operator|read_only]
+//!                                     create an admin and print the only bundle
 //!   admin list                        list admin identities (no secrets)
 //!   admin rotate <admin-id>           issue a new K1 + TOTP pair, revoke sessions
 //!   admin revoke <admin-id>           revoke an admin and all of its sessions
@@ -11,22 +12,26 @@ use anyhow::{bail, Context, Result};
 use sqlx::Row;
 use uuid::Uuid;
 use zylara_api::admin::keys::{generate_admin_bundle, GeneratedAdminBundle};
+use zylara_api::admin::roles::{
+    has_other_active_owner, lock_owner_mutations, normalize_operator_label, AdminRole,
+};
 use zylara_api::config::Config;
 use zylara_api::state::{connect_db, run_migrations};
 
 const USAGE: &str = "Uso:
-  admin bootstrap --label <label>
+  admin bootstrap --label <label> [--role owner|operator|read_only]
   admin list
   admin rotate <admin-id>
   admin revoke <admin-id>
   admin unlock <admin-id>";
 
 fn validate_label(raw: &str) -> Result<String> {
-    let label = raw.trim();
-    if label.is_empty() || label.chars().count() > 80 || label.chars().any(char::is_control) {
-        bail!("label precisa ter entre 1 e 80 caracteres, sem caracteres de controle");
-    }
-    Ok(label.to_string())
+    normalize_operator_label(raw).map_err(|message| anyhow::anyhow!(message))
+}
+
+fn parse_role(raw: &str) -> Result<AdminRole> {
+    AdminRole::parse(raw)
+        .ok_or_else(|| anyhow::anyhow!("papel inválido `{raw}`; use owner, operator ou read_only"))
 }
 
 fn flag_value(args: &[String], name: &str) -> Option<String> {
@@ -36,9 +41,10 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
-fn print_bundle(heading: &str, label: &str, bundle: &GeneratedAdminBundle) {
+fn print_bundle(heading: &str, label: &str, role: AdminRole, bundle: &GeneratedAdminBundle) {
     println!("{heading}");
     println!("ID: {label} ({})", bundle.admin_id);
+    println!("Papel: {role}");
     println!("Chave de acesso (K1): {}", bundle.access_key);
     println!("Segredo TOTP (K2): {}", bundle.totp_secret);
     println!("URI otpauth: {}", bundle.otpauth_uri);
@@ -47,14 +53,19 @@ fn print_bundle(heading: &str, label: &str, bundle: &GeneratedAdminBundle) {
     );
 }
 
-async fn load_admin_label(pool: &sqlx::PgPool, id: Uuid) -> Result<String> {
-    let row = sqlx::query("SELECT label FROM admin_users WHERE id = $1")
+async fn load_admin_identity(pool: &sqlx::PgPool, id: Uuid) -> Result<(String, AdminRole)> {
+    let row = sqlx::query("SELECT label, role FROM admin_users WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
         .context("consultando admin")?;
     match row {
-        Some(row) => Ok(row.get("label")),
+        Some(row) => {
+            let label: String = row.get("label");
+            let role_raw: String = row.get("role");
+            let role = parse_role(&role_raw)?;
+            Ok((label, role))
+        }
         None => bail!("admin {id} não encontrado"),
     }
 }
@@ -64,6 +75,10 @@ async fn bootstrap(pool: &sqlx::PgPool, config: &Config, args: &[String]) -> Res
         bail!("informe --label <label>");
     };
     let label = validate_label(&raw_label)?;
+    let role = match flag_value(args, "--role") {
+        Some(raw) => parse_role(&raw)?,
+        None => AdminRole::Owner,
+    };
     let bundle = generate_admin_bundle(&label).context("gerando bundle administrativo")?;
     let totp_enc = config
         .crypto
@@ -71,12 +86,13 @@ async fn bootstrap(pool: &sqlx::PgPool, config: &Config, args: &[String]) -> Res
         .context("cifrando segredo TOTP")?;
     let inserted = sqlx::query(
         "INSERT INTO admin_users
-            (id, label, access_key_prefix, access_key_hash, totp_secret_enc)
-         VALUES ($1, $2, $3, $4, $5)
+            (id, label, role, access_key_prefix, access_key_hash, totp_secret_enc)
+         VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (access_key_prefix) DO NOTHING",
     )
     .bind(bundle.admin_id)
     .bind(&label)
+    .bind(role.as_str())
     .bind(&bundle.prefix)
     .bind(&bundle.access_key_hash)
     .bind(&totp_enc)
@@ -86,13 +102,13 @@ async fn bootstrap(pool: &sqlx::PgPool, config: &Config, args: &[String]) -> Res
     if inserted.rows_affected() == 0 {
         bail!("colisão de prefixo de chave; execute o comando novamente");
     }
-    print_bundle("Admin criado.", &label, &bundle);
+    print_bundle("Admin criado.", &label, role, &bundle);
     Ok(())
 }
 
 async fn list(pool: &sqlx::PgPool) -> Result<()> {
     let rows = sqlx::query(
-        "SELECT a.id, a.label, a.status, a.failed_attempts, a.locked_until,
+        "SELECT a.id, a.label, a.role, a.status, a.failed_attempts, a.locked_until,
                 a.created_at, a.last_login_at,
                 (SELECT COUNT(*)::BIGINT FROM admin_sessions s
                   WHERE s.admin_id = a.id AND s.revoked_at IS NULL
@@ -110,6 +126,8 @@ async fn list(pool: &sqlx::PgPool) -> Result<()> {
     for row in rows {
         let id: Uuid = row.get("id");
         let label: String = row.get("label");
+        let role_raw: String = row.get("role");
+        let role = parse_role(&role_raw)?;
         let status: String = row.get("status");
         let failed: i32 = row.get("failed_attempts");
         let locked: Option<chrono::DateTime<chrono::Utc>> = row.get("locked_until");
@@ -117,7 +135,7 @@ async fn list(pool: &sqlx::PgPool) -> Result<()> {
         let last_login: Option<chrono::DateTime<chrono::Utc>> = row.get("last_login_at");
         let sessions: i64 = row.get("active_sessions");
         println!(
-            "{id}  label={label:?}  status={status}  failed={failed}  locked_until={}  created={created}  last_login={}  sessions={sessions}",
+            "{id}  label={label:?}  role={role}  status={status}  failed={failed}  locked_until={}  created={created}  last_login={}  sessions={sessions}",
             locked.map(|value| value.to_rfc3339()).unwrap_or_else(|| "-".into()),
             last_login
                 .map(|value| value.to_rfc3339())
@@ -129,7 +147,7 @@ async fn list(pool: &sqlx::PgPool) -> Result<()> {
 
 async fn rotate(pool: &sqlx::PgPool, config: &Config, payload: &str) -> Result<()> {
     let admin_id = Uuid::parse_str(payload.trim()).context("admin-id inválido")?;
-    let label = load_admin_label(pool, admin_id).await?;
+    let (label, role) = load_admin_identity(pool, admin_id).await?;
     let bundle = generate_admin_bundle(&label).context("gerando novo bundle")?;
     let totp_enc = config
         .crypto
@@ -170,6 +188,7 @@ async fn rotate(pool: &sqlx::PgPool, config: &Config, payload: &str) -> Result<(
     print_bundle(
         "Novo par de chaves emitido; sessões anteriores revogadas.",
         &label,
+        role,
         &bundle,
     );
     Ok(())
@@ -178,6 +197,33 @@ async fn rotate(pool: &sqlx::PgPool, config: &Config, payload: &str) -> Result<(
 async fn revoke(pool: &sqlx::PgPool, payload: &str) -> Result<()> {
     let admin_id = Uuid::parse_str(payload.trim()).context("admin-id inválido")?;
     let mut tx = pool.begin().await.context("abrindo transação")?;
+    lock_owner_mutations(&mut tx)
+        .await
+        .context("travando mutações de owners")?;
+    let row = sqlx::query(
+        "SELECT role, status
+           FROM admin_users
+          WHERE id = $1
+          FOR UPDATE",
+    )
+    .bind(admin_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("consultando admin")?;
+    let Some(row) = row else {
+        bail!("admin {admin_id} não encontrado");
+    };
+    let role_raw: String = row.get("role");
+    let role = parse_role(&role_raw)?;
+    let status: String = row.get("status");
+    if status == "active" && role == AdminRole::Owner {
+        let another_owner = has_other_active_owner(&mut tx, admin_id)
+            .await
+            .context("contando owners ativos")?;
+        if !another_owner {
+            bail!("não é possível revogar o último owner ativo");
+        }
+    }
     let revoked_sessions: u64 = sqlx::query(
         "UPDATE admin_sessions SET revoked_at = now()
           WHERE admin_id = $1 AND revoked_at IS NULL",

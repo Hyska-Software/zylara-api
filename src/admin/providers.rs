@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::admin::audit::{self, AdminAudit};
 use crate::admin::models::load_overrides;
 use crate::admin::session::{
-    admin_mutation_allowed, require_admin_read, require_admin_write, require_recent_reauth,
+    admin_mutation_allowed, require_admin_read, require_admin_write_owner, require_recent_reauth,
 };
 use crate::admin::{resolve_client_ip, user_agent};
 use crate::error::{ApiError, ApiResult};
@@ -181,7 +181,7 @@ pub async fn create_provider_key(
     headers: HeaderMap,
     Json(payload): Json<CreateProviderKeyRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let auth = require_admin_write(&state, &headers).await?;
+    let auth = require_admin_write_owner(&state, &headers).await?;
     require_recent_reauth(&state, &auth)?;
     admin_mutation_allowed(&state, auth.admin.id).await?;
     let upstream = provider_for(&state, &upstream_id)?;
@@ -313,7 +313,7 @@ pub async fn update_provider_key(
     headers: HeaderMap,
     Json(payload): Json<UpdateProviderKeyRequest>,
 ) -> ApiResult<Json<Value>> {
-    let auth = require_admin_write(&state, &headers).await?;
+    let auth = require_admin_write_owner(&state, &headers).await?;
     require_recent_reauth(&state, &auth)?;
     admin_mutation_allowed(&state, auth.admin.id).await?;
     let upstream = provider_for(&state, &upstream_id)?;
@@ -426,7 +426,7 @@ pub async fn revoke_provider_key(
     Path((upstream_id, key_id)): Path<(String, Uuid)>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    let auth = require_admin_write(&state, &headers).await?;
+    let auth = require_admin_write_owner(&state, &headers).await?;
     require_recent_reauth(&state, &auth)?;
     admin_mutation_allowed(&state, auth.admin.id).await?;
     let upstream = provider_for(&state, &upstream_id)?;

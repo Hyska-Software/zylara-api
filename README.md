@@ -115,6 +115,7 @@ O console fica em `/{locale}/admin` no LuminaSite e consome `/v1/admin/*` com co
 docker compose run --rm api cargo run --bin admin -- bootstrap --label "Owner"
 # produção (imagem runtime já contém o binário `admin`):
 docker compose -f docker-compose.prod.yml exec api admin bootstrap --label "Owner"
+# papéis: --role owner|operator|read_only (default owner); owner também gerencia em /admin/operators
 # rotação/revogação/desbloqueio/listagem:
 docker compose -f docker-compose.prod.yml exec api admin rotate <admin-id>
 docker compose -f docker-compose.prod.yml exec api admin revoke <admin-id>
@@ -131,6 +132,8 @@ O console também tem **`/admin/monitoring`** (`GET /v1/admin/monitoring?range=2
 A aba **`/admin/performance`** (`GET /v1/admin/performance?range=1h|24h|7d`) mostra gráficos de desempenho e uso da aplicação (requisições/falhas, latência p95, TTFT p95, tokens de entrada/saída/cache, tokens/s de saída, cache hit, custo e custo por 1k tokens, top modelos) e métricas do servidor/VPS (CPU, carga, memória, swap, disco raiz, rede e E/S de disco). Em produção o `docker-compose.prod.yml` sobe um `prom/node-exporter` somente na rede interna, sem portas publicadas, com `/proc`, `/sys` e `/` em modo somente leitura; a API coleta a cada `HOST_METRICS_INTERVAL_SECS` (padrão 10 s) via `HOST_METRICS_URL` e mantém as amostras por `HOST_METRICS_RETENTION_DAYS` (padrão 30 dias). Sem `HOST_METRICS_URL`, a aba exibe apenas as métricas da aplicação e um aviso de coletor não configurado. Nenhum label do host (hostname, IP, interface, device) é armazenado ou exposto.
 
 A aba **`/admin/providers`** (`GET/POST/PATCH/DELETE /v1/admin/providers*`) gerencia o pool de chaves dos provedores: cadastro de várias chaves por provedor, desativação/reativação, revogação e acompanhamento de cooldown/erros. Chaves de ambiente são importadas uma vez e criptografadas no banco; as novas usam AES-256-GCM com AAD por linha e nunca são exibidas novamente (apenas prefixo/últimos 4). A inferência usa rodízio e failover apenas em `429/401/402/403` antes do stream, com cooldown persistido (`Retry-After` ou backoff exponencial), sem retry em erro de rede/5xx para evitar cobrança dupla. Produção usa `INFERENCE_CONCURRENCY=128` e `DB_POOL_MAX_CONNECTIONS=32`; `INFERENCE_RPM=120` continua por API key do cliente. Em múltiplas instâncias, um advisory lock do Postgres garante que só o líder execute sync, monitoramento e métricas do host. Detalhes em `docs/API.md` e `docs/SECURITY.md`.
+
+A aba **`/admin/operators`** (owner-only) gerencia operadores e papéis: `owner` (acesso completo), `operator` (operações do dia a dia: usuários, API keys de clientes, disponibilidade de modelos/provedores e monitoramento) e `read_only` (somente consulta). O owner cria operadores com bundle K1/TOTP exibido uma única vez (`no-store`, sem log/auditoria), altera papéis, revoga sessões e revoga operadores; todas as mutações exigem reautenticação recente e ficam na auditoria. O último owner ativo é protegido e a auto-revogação é bloqueada; o papel é relido do banco a cada requisição. O CLI `admin bootstrap --role` e `admin revoke` (também protegido contra remover o último owner) continuam como break-glass.
 
 ### Logs e health
 

@@ -13,7 +13,8 @@ use uuid::Uuid;
 use crate::account::deletion::delete_user_account_tx;
 use crate::admin::audit::{self, AdminAudit};
 use crate::admin::session::{
-    admin_mutation_allowed, require_admin_read, require_admin_write, require_recent_reauth,
+    admin_mutation_allowed, require_admin_read, require_admin_write, require_admin_write_owner,
+    require_recent_reauth,
 };
 use crate::admin::{normalize_reason, resolve_client_ip, user_agent};
 use crate::credits::quota::load_wallet_snapshot;
@@ -674,7 +675,7 @@ pub async fn delete_user(
     Path(user_id): Path<Uuid>,
     Json(request): Json<DeleteUserRequest>,
 ) -> ApiResult<Json<Value>> {
-    let auth = require_admin_write(&state, &headers).await?;
+    let auth = require_admin_write_owner(&state, &headers).await?;
     require_recent_reauth(&state, &auth)?;
     admin_mutation_allowed(&state, auth.admin.id).await?;
     let reason = normalize_reason(&request.reason)?;

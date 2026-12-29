@@ -12,9 +12,11 @@ pub mod credits;
 pub mod keys;
 pub mod models;
 pub mod monitoring;
+pub mod operators;
 pub mod overview;
 pub mod performance;
 pub mod providers;
+pub mod roles;
 pub mod session;
 pub mod totp;
 pub mod users;
@@ -40,6 +42,22 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/admin/auth/sessions", get(auth::list_sessions))
         .route("/v1/admin/auth/sessions/{id}", delete(auth::revoke_session))
         .route("/v1/admin/overview", get(overview::overview))
+        .route(
+            "/v1/admin/operators",
+            get(operators::list_operators).post(operators::create_operator),
+        )
+        .route(
+            "/v1/admin/operators/{id}",
+            patch(operators::update_operator),
+        )
+        .route(
+            "/v1/admin/operators/{id}/revoke",
+            post(operators::revoke_operator),
+        )
+        .route(
+            "/v1/admin/operators/{id}/revoke-sessions",
+            post(operators::revoke_operator_sessions),
+        )
         .route("/v1/admin/monitoring", get(monitoring::snapshot))
         .route("/v1/admin/performance", get(performance::snapshot))
         .route(

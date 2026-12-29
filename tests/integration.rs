@@ -3553,6 +3553,7 @@ async fn admin_auth_requires_two_keys_and_isolated_session() {
     rewind_admin_totp(&env, creds.id).await;
     let (cookie, csrf, payload) = admin_login_success(&env, &creds).await;
     assert_eq!(payload["admin"]["label"], "Owner");
+    assert_eq!(payload["admin"]["role"], "owner");
     assert!(cookie.starts_with("zyl_admin=zyl_adm_s_"));
     assert!(!csrf.is_empty());
 
@@ -6233,6 +6234,660 @@ async fn background_leader_advisory_lock_is_exclusive() {
         .close()
         .await
         .expect("close second leader connection");
+}
+
+async fn create_operator_via_api(
+    env: &TestEnv,
+    headers: &[(&str, &str)],
+    label: &str,
+    role: &str,
+) -> (HeaderMap, Value, AdminCreds) {
+    let (status, response_headers, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/operators",
+            &json!({ "label": label, "role": role }),
+            headers,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    let operator = payload["operator"].clone();
+    let creds = AdminCreds {
+        id: Uuid::parse_str(operator["id"].as_str().unwrap()).unwrap(),
+        access_key: payload["credentials"]["accessKey"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        totp_secret: payload["credentials"]["totpSecret"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    };
+    assert!(payload["credentials"]["otpauthUri"]
+        .as_str()
+        .unwrap()
+        .starts_with("otpauth://totp/"));
+    (response_headers, payload, creds)
+}
+
+#[tokio::test]
+async fn admin_operators_crud_bundle_reauth_and_audit() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let owner = seed_admin(&env, "Owner").await;
+    let (owner_cookie, owner_csrf, owner_login) = admin_login_success(&env, &owner).await;
+    assert_eq!(owner_login["admin"]["role"], "owner");
+    let owner_headers = admin_write_headers(&owner_cookie, &owner_csrf);
+
+    // Mutations without the per-session CSRF header are rejected.
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/operators",
+            &json!({ "label": "Sem CSRF", "role": "operator" }),
+            &[
+                ("cookie", &owner_cookie),
+                ("origin", ADMIN_ORIGIN),
+                ("sec-fetch-site", "same-site"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "invalid_admin_csrf");
+
+    // Create operator + read_only through the owner-only API.
+    let (create_headers, created, operator_creds) =
+        create_operator_via_api(&env, &owner_headers, "Suporte", "operator").await;
+    assert!(create_headers
+        .get(header::CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .contains("no-store"));
+    assert!(create_headers
+        .get(header::PRAGMA)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .contains("no-cache"));
+    assert_eq!(created["operator"]["role"], "operator");
+    assert_eq!(created["operator"]["status"], "active");
+    assert_eq!(created["operator"]["label"], "Suporte");
+    let operator_secret = created["credentials"]["accessKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let operator_totp = created["credentials"]["totpSecret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(operator_secret.starts_with("zyl_adm_"));
+    assert!(operator_totp.len() >= 16);
+
+    let (_, _, read_only_creds) =
+        create_operator_via_api(&env, &owner_headers, "Auditor", "read_only").await;
+
+    // Stored only as hash / encrypted TOTP; never plaintext.
+    let (stored_hash, stored_totp_enc, stored_role): (String, String, String) = sqlx::query_as(
+        "SELECT access_key_hash, totp_secret_enc, role FROM admin_users WHERE id = $1",
+    )
+    .bind(operator_creds.id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_role, "operator");
+    assert_ne!(stored_hash, operator_secret);
+    assert!(!stored_hash.contains(&operator_secret));
+    assert!(stored_totp_enc.starts_with("v1:"));
+    assert!(!stored_totp_enc.contains(&operator_totp));
+
+    // Listing exposes metadata only (never K1/TOTP/URI).
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/operators", &[("cookie", &owner_cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let list_text = String::from_utf8_lossy(&body);
+    assert!(!list_text.contains(&operator_secret));
+    assert!(!list_text.contains(&operator_totp));
+    assert!(!list_text.contains("otpauth://"));
+    let listed: Value = serde_json::from_slice(&body).unwrap();
+    let items = listed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    let owner_row = items
+        .iter()
+        .find(|item| item["id"] == owner.id.to_string())
+        .unwrap();
+    assert_eq!(owner_row["current"], true);
+    assert_eq!(owner_row["role"], "owner");
+    let operator_row = items
+        .iter()
+        .find(|item| item["id"] == operator_creds.id.to_string())
+        .unwrap();
+    assert_eq!(operator_row["role"], "operator");
+    assert_eq!(operator_row["current"], false);
+
+    // Reauth required on every operator mutation.
+    sqlx::query(
+        "UPDATE admin_sessions SET reauth_at = now() - interval '10 minutes' WHERE admin_id = $1",
+    )
+    .bind(owner.id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/operators",
+            &json!({ "label": "Sem reauth", "role": "operator" }),
+            &owner_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_reauth_required");
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &format!("/v1/admin/operators/{}", operator_creds.id),
+            &json!({ "role": "read_only" }),
+            &owner_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_reauth_required");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &format!("/v1/admin/operators/{}/revoke-sessions", operator_creds.id),
+            &json!({}),
+            &owner_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_reauth_required");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &format!("/v1/admin/operators/{}/revoke", operator_creds.id),
+            &json!({}),
+            &owner_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_reauth_required");
+    sqlx::query("UPDATE admin_sessions SET reauth_at = now() WHERE admin_id = $1")
+        .bind(owner.id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    // Login as the created operator and verify its role/matrix.
+    let (op_cookie, op_csrf, op_login) = admin_login_success(&env, &operator_creds).await;
+    assert_eq!(op_login["admin"]["role"], "operator");
+    assert_eq!(op_login["admin"]["id"], operator_creds.id.to_string());
+    let op_headers = admin_write_headers(&op_cookie, &op_csrf);
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/operators", &[("cookie", &op_cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_role_forbidden");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/operators",
+            &json!({ "label": "Sem permissão", "role": "operator" }),
+            &op_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_role_forbidden");
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &format!("/v1/admin/operators/{}", operator_creds.id),
+            &json!({ "role": "owner" }),
+            &op_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_role_forbidden");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/providers/openai/keys",
+            &json!({ "label": "Sem permissão", "secret": "sk-forbidden-key-0001" }),
+            &op_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_role_forbidden");
+    let missing_user = Uuid::new_v4();
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &format!("/v1/admin/users/{missing_user}/credits/adjust"),
+            &json!({}),
+            &op_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_role_forbidden");
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &format!("/v1/admin/users/{missing_user}/quota"),
+            &json!({}),
+            &op_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_role_forbidden");
+    let (status, _, body) = send(
+        &env.app,
+        delete_json_request(
+            &format!("/v1/admin/users/{missing_user}"),
+            &json!({}),
+            &op_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_role_forbidden");
+    // Operator CAN toggle availability.
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            "/v1/admin/providers/availability",
+            &json!({ "upstream": "openai", "enabled": true }),
+            &op_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // read_only: reads allowed, mutations denied, self-service logout works.
+    let (ro_cookie, ro_csrf, ro_login) = admin_login_success(&env, &read_only_creds).await;
+    assert_eq!(ro_login["admin"]["role"], "read_only");
+    let ro_headers = admin_write_headers(&ro_cookie, &ro_csrf);
+    let (status, _, _) = send(
+        &env.app,
+        get_request("/v1/admin/models", &[("cookie", &ro_cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(
+        &env.app,
+        get_request("/v1/admin/operators", &[("cookie", &ro_cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            "/v1/admin/providers/availability",
+            &json!({ "upstream": "openai", "enabled": true }),
+            &ro_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_role_forbidden");
+    let (status, _, _) = send(
+        &env.app,
+        post_json_request("/v1/admin/auth/logout", &json!({}), &ro_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(
+        &env.app,
+        get_request("/v1/admin/auth/session", &[("cookie", &ro_cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Changing another operator's role revokes their sessions immediately.
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &format!("/v1/admin/operators/{}", operator_creds.id),
+            &json!({ "role": "read_only" }),
+            &owner_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let changed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(changed["operator"]["role"], "read_only");
+    assert!(changed["sessionsRevoked"].as_u64().unwrap() >= 1);
+    let (status, _, _) = send(
+        &env.app,
+        get_request("/v1/admin/auth/session", &[("cookie", &op_cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Label + role update together; no active sessions to revoke.
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &format!("/v1/admin/operators/{}", operator_creds.id),
+            &json!({ "label": "Suporte N1", "role": "operator" }),
+            &owner_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let restored: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(restored["operator"]["label"], "Suporte N1");
+    assert_eq!(restored["operator"]["role"], "operator");
+    assert_eq!(restored["sessionsRevoked"], 0);
+
+    // Re-login and revoke sessions, then revoke the operator permanently.
+    rewind_admin_totp(&env, operator_creds.id).await;
+    let (op_cookie, _op_csrf, _) = admin_login_success(&env, &operator_creds).await;
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &format!("/v1/admin/operators/{}/revoke-sessions", operator_creds.id),
+            &json!({}),
+            &owner_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let revoked_sessions: Value = serde_json::from_slice(&body).unwrap();
+    assert!(revoked_sessions["revoked"].as_u64().unwrap() >= 1);
+    let (status, _, _) = send(
+        &env.app,
+        get_request("/v1/admin/auth/session", &[("cookie", &op_cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &format!("/v1/admin/operators/{}/revoke", operator_creds.id),
+            &json!({ "reason": "desligado" }),
+            &owner_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let revoked: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(revoked["revoked"], true);
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &format!("/v1/admin/operators/{}/revoke", operator_creds.id),
+            &json!({}),
+            &owner_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "operator_revoked");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &format!("/v1/admin/operators/{}/revoke-sessions", operator_creds.id),
+            &json!({}),
+            &owner_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "operator_revoked");
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &format!("/v1/admin/operators/{}", Uuid::new_v4()),
+            &json!({ "role": "operator" }),
+            &owner_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(response_error_code(&body), "operator_not_found");
+
+    // Audit actions and secret hygiene.
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM admin_audit_log
+          WHERE target_type = 'admin_user' AND target_id = $1
+          ORDER BY id",
+    )
+    .bind(operator_creds.id.to_string())
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    for expected in [
+        "admin.operator.created",
+        "admin.operator.role_changed",
+        "admin.operator.sessions_revoked",
+        "admin.operator.revoked",
+    ] {
+        assert!(
+            actions.iter().any(|action| action == expected),
+            "missing audit action {expected}: {actions:?}"
+        );
+    }
+    for secret in [&operator_secret, &operator_totp] {
+        let audit_leaks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM admin_audit_log
+              WHERE COALESCE(metadata::text, '') LIKE '%' || $1 || '%'
+                 OR COALESCE(target_id, '') LIKE '%' || $1 || '%'",
+        )
+        .bind(secret)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(audit_leaks, 0);
+        let log_leaks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM active_logs
+              WHERE COALESCE(message, '') LIKE '%' || $1 || '%'
+                 OR COALESCE(metadata::text, '') LIKE '%' || $1 || '%'",
+        )
+        .bind(secret)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        assert_eq!(log_leaks, 0);
+    }
+}
+
+#[tokio::test]
+async fn admin_roles_matrix_self_protection_and_live_role() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let owner_a = seed_admin(&env, "Owner A").await;
+    let (a_cookie, a_csrf, _) = admin_login_success(&env, &owner_a).await;
+    let a_headers = admin_write_headers(&a_cookie, &a_csrf);
+
+    // Input validation.
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/operators",
+            &json!({ "label": "Papel inválido", "role": "viewer" }),
+            &a_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response_error_code(&body), "invalid_role");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/operators",
+            &json!({ "label": "   ", "role": "operator" }),
+            &a_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response_error_code(&body), "invalid_operator_label");
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &format!("/v1/admin/operators/{}", owner_a.id),
+            &json!({}),
+            &a_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response_error_code(&body), "invalid_update");
+
+    // Single owner cannot demote or revoke itself.
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &format!("/v1/admin/operators/{}", owner_a.id),
+            &json!({ "role": "read_only" }),
+            &a_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "last_owner_required");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &format!("/v1/admin/operators/{}/revoke", owner_a.id),
+            &json!({}),
+            &a_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "cannot_modify_self");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &format!("/v1/admin/operators/{}/revoke-sessions", owner_a.id),
+            &json!({}),
+            &a_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "cannot_modify_self");
+
+    // Create a second owner and log in as it.
+    let (_, _, owner_b) = create_operator_via_api(&env, &a_headers, "Owner B", "owner").await;
+    let (b_cookie, b_csrf, b_login) = admin_login_success(&env, &owner_b).await;
+    assert_eq!(b_login["admin"]["role"], "owner");
+    let b_headers = admin_write_headers(&b_cookie, &b_csrf);
+
+    // Owner A demotes itself; role takes effect immediately on the existing
+    // session (no logout), and current session remains valid.
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &format!("/v1/admin/operators/{}", owner_a.id),
+            &json!({ "role": "operator" }),
+            &a_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let demoted: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(demoted["operator"]["role"], "operator");
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/auth/session", &[("cookie", &a_cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let session_after: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(session_after["admin"]["role"], "operator");
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/operators", &[("cookie", &a_cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_role_forbidden");
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &format!("/v1/admin/operators/{}", owner_b.id),
+            &json!({ "role": "read_only" }),
+            &a_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_role_forbidden");
+
+    // Owner B is now the sole owner: cannot demote/revoke itself.
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &format!("/v1/admin/operators/{}", owner_b.id),
+            &json!({ "role": "operator" }),
+            &b_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "last_owner_required");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &format!("/v1/admin/operators/{}/revoke", owner_b.id),
+            &json!({}),
+            &b_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "cannot_modify_self");
+
+    // Owner B revokes the demoted operator A; A's session is invalidated.
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &format!("/v1/admin/operators/{}/revoke", owner_a.id),
+            &json!({ "reason": "papel alterado" }),
+            &b_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let revoked: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(revoked["revoked"], true);
+    assert!(revoked["sessionsRevoked"].as_u64().unwrap() >= 1);
+    let (status, _, _) = send(
+        &env.app,
+        get_request("/v1/admin/auth/session", &[("cookie", &a_cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
