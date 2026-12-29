@@ -34,7 +34,7 @@ Access tokens são opacos (`zyl_at_…`), armazenados só como hash, com 15 min 
 
 ### 1.3 API keys de inferência
 
-Formato `zyl_sk_<prefixo_hex>_<segredo_base64url>`. O banco guarda prefixo, hash SHA-256, últimos 4 caracteres e escopos (`["inference"]`). A chave completa só é exibida na criação e expira em 365 dias (`expiresAt` na listagem; keys expiradas deixam de autenticar). Envie em `Authorization: Bearer zyl_sk_…` ou `x-api-key`; **não** é aceita API key em query string (`?key=`/`?api_key=` são ignorados).
+Formato `zyl_sk_<prefixo_hex>_<segredo_base64url>`. O banco guarda prefixo, hash SHA-256, últimos 4 caracteres e escopos (`["inference"]`). A chave completa só é exibida na criação (ou na rotação) e, por padrão, expira em 365 dias; o usuário pode escolher outra validade na criação/edição ou definir `expiresAt: null` para não expirar (`expiresAt` e `status` aparecem na listagem; keys expiradas deixam de autenticar e não podem ser reativadas). Envie em `Authorization: Bearer zyl_sk_…` ou `x-api-key`; **não** é aceita API key em query string (`?key=`/`?api_key=` são ignorados).
 
 ## 2. Conta e uso (Bearer OAuth ou sessão web do site)
 
@@ -66,9 +66,11 @@ Os endpoints abaixo aceitam **Bearer OAuth** (desktop) ou, no console do site, o
 | POST | `/v1/team/leave` | account:write | Membro sai do time → `{left:true}` |
 | GET | `/v1/team/models` | account:read | Owner lista modelos do gateway com `enabled` conforme a allowlist do time: `{items:[{id,name,upstream,enabled}]}` |
 | PUT | `/v1/team/models` | account:write | Owner define allowlist `{allowedModels: string[]\|null}` (`null` = todos; `[]` = nenhum) → `{items}` |
-| GET | `/v1/account/api-keys` | keys:read | Lista chaves ativas mascaradas (inclui `expiresAt`) |
-| POST | `/v1/account/api-keys` | keys:write | `{name}` → `201 {key:{…}, secret:"zyl_sk_…"}` (segredo uma única vez; validade 365 dias) |
-| DELETE | `/v1/account/api-keys/{id}` | keys:write | Revoga a chave |
+| GET | `/v1/account/api-keys?includeExpired=true` | keys:read | Lista chaves mascaradas, com `status` (`active`, `expired` ou `disabled`) e `expiresAt`; sem o parâmetro omite expiradas (compatível com clientes antigos) e nunca retorna revogadas |
+| POST | `/v1/account/api-keys` | keys:write | `{name, expiresAt?}` → `201 {key:{…}, secret:"zyl_sk_…"}` (segredo uma única vez; `expiresAt` RFC 3339 futuro ≥ 5 min, `null` = nunca, omitido = 365 dias) |
+| PATCH | `/v1/account/api-keys/{id}` | keys:write | `{name?, expiresAt?}` → `{key}` (renomeia e/ou altera a expiração; `expiresAt: null` = nunca; só chave ativa; expirada → `409 api_key_expired`, desativada → `403 api_key_disabled`) |
+| POST | `/v1/account/api-keys/{id}/rotate` | keys:write | Gera novo segredo para a mesma chave ativa → `{key, secret:"zyl_sk_…"}` (invalida o segredo anterior atomicamente; preserva id, nome, expiração, escopos, limites e histórico) |
+| DELETE | `/v1/account/api-keys/{id}` | keys:write | Revoga a chave (também permitido para expiradas/desativadas) |
 | POST | `/v1/auth/logout` | sessão web | Revoga a sessão do navegador e limpa cookies; exige `Origin` permitido + `x-zylara-csrf: 1`; idempotente → `{ok:true}` |
 
 `overview`:

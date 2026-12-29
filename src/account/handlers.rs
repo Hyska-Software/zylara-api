@@ -5,8 +5,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use sqlx::Row;
 use uuid::Uuid;
@@ -320,6 +320,47 @@ pub async fn ledger(
     Ok(Json(json!({ "items": items, "nextCursor": next_cursor })))
 }
 
+const DEFAULT_API_KEY_LIFETIME_DAYS: i64 = 365;
+const MIN_API_KEY_EXPIRY_LEAD_SECS: i64 = 300;
+
+fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn normalize_api_key_name(raw: &str) -> ApiResult<String> {
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if !(1..=64).contains(&count) || trimmed.chars().any(char::is_control) {
+        return Err(ApiError::bad_request(
+            "invalid_name",
+            "Informe um nome de 1 a 64 caracteres, sem caracteres de controle.",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_api_key_expiry(raw: &str, now: DateTime<Utc>) -> ApiResult<DateTime<Utc>> {
+    let expires_at = DateTime::parse_from_rfc3339(raw.trim())
+        .map(|value| value.with_timezone(&Utc))
+        .map_err(|_| {
+            ApiError::bad_request(
+                "invalid_expiry",
+                "Informe uma data de expiração válida em formato ISO 8601.",
+            )
+        })?;
+    if expires_at < now + Duration::seconds(MIN_API_KEY_EXPIRY_LEAD_SECS) {
+        return Err(ApiError::bad_request(
+            "invalid_expiry",
+            "A expiração precisa estar pelo menos 5 minutos no futuro.",
+        ));
+    }
+    Ok(expires_at)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiKeyView {
@@ -328,51 +369,76 @@ pub struct ApiKeyView {
     pub key_prefix: String,
     pub last_four: String,
     pub scopes: Vec<String>,
+    pub status: String,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
-fn key_view(row: &sqlx::postgres::PgRow) -> ApiKeyView {
+fn key_view(row: &sqlx::postgres::PgRow, now: DateTime<Utc>) -> ApiKeyView {
+    let expires_at: Option<DateTime<Utc>> = row.get("expires_at");
+    let admin_disabled_at: Option<DateTime<Utc>> = row.get("admin_disabled_at");
+    let status = if expires_at.is_some_and(|expires| expires <= now) {
+        "expired"
+    } else if admin_disabled_at.is_some() {
+        "disabled"
+    } else {
+        "active"
+    };
     ApiKeyView {
         id: row.get("id"),
         name: row.get("name"),
         key_prefix: row.get("key_prefix"),
         last_four: row.get("last_four"),
         scopes: row.get("scopes"),
+        status: status.to_string(),
         created_at: row.get("created_at"),
         last_used_at: row.get("last_used_at"),
-        expires_at: row.get("expires_at"),
+        expires_at,
         revoked_at: row.get("revoked_at"),
     }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiKeysQuery {
+    #[serde(default)]
+    pub include_expired: bool,
 }
 
 /// `GET /v1/account/api-keys`.
 pub async fn list_api_keys(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<ApiKeysQuery>,
 ) -> ApiResult<Json<Value>> {
     let auth = require_account_read(&state, &headers, "keys:read").await?;
+    let now = Utc::now();
     let rows = sqlx::query(
-        "SELECT id, name, key_prefix, last_four, scopes, created_at, last_used_at, expires_at, revoked_at
+        "SELECT id, name, key_prefix, last_four, scopes, created_at, last_used_at,
+                expires_at, revoked_at, admin_disabled_at
            FROM api_keys
           WHERE user_id = $1 AND revoked_at IS NULL
-            AND (expires_at IS NULL OR expires_at > now())
-          ORDER BY created_at DESC",
+            AND ($2 OR expires_at IS NULL OR expires_at > now())
+          ORDER BY (expires_at IS NOT NULL AND expires_at <= now()) ASC, created_at DESC",
     )
     .bind(auth.user_id)
+    .bind(query.include_expired)
     .fetch_all(&state.pool)
     .await
     .map_err(|error| ApiError::internal(format!("db: {error}")))?;
-    let items: Vec<ApiKeyView> = rows.iter().map(key_view).collect();
+    let items: Vec<ApiKeyView> = rows.iter().map(|row| key_view(row, now)).collect();
     Ok(Json(json!({ "items": items })))
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateApiKeyRequest {
     #[serde(default)]
     pub name: String,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub expires_at: Option<Option<String>>,
 }
 
 /// `POST /v1/account/api-keys` — returns the secret exactly once.
@@ -390,13 +456,13 @@ pub async fn create_api_key(
             "Verifique seu e-mail antes de criar uma API key.",
         ));
     }
-    let name = request.name.trim().chars().take(64).collect::<String>();
-    if name.is_empty() {
-        return Err(ApiError::bad_request(
-            "invalid_name",
-            "Dê um nome para a API key.",
-        ));
-    }
+    let now = Utc::now();
+    let name = normalize_api_key_name(&request.name)?;
+    let expires_at = match request.expires_at {
+        None => Some(now + Duration::days(DEFAULT_API_KEY_LIFETIME_DAYS)),
+        Some(None) => None,
+        Some(Some(raw)) => Some(parse_api_key_expiry(&raw, now)?),
+    };
     let generated =
         generate_api_key().map_err(|error| ApiError::internal(format!("key: {error}")))?;
     let id = Uuid::new_v4();
@@ -428,8 +494,9 @@ pub async fn create_api_key(
     }
     let inserted = sqlx::query(
         "INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, last_four, scopes, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, ARRAY['inference']::TEXT[], now() + interval '365 days')
-         RETURNING id, name, key_prefix, last_four, scopes, created_at, last_used_at, expires_at, revoked_at",
+         VALUES ($1, $2, $3, $4, $5, $6, ARRAY['inference']::TEXT[], $7)
+         RETURNING id, name, key_prefix, last_four, scopes, created_at, last_used_at,
+                   expires_at, revoked_at, admin_disabled_at",
     )
     .bind(id)
     .bind(auth.user_id)
@@ -437,13 +504,14 @@ pub async fn create_api_key(
     .bind(&generated.prefix)
     .bind(&generated.hash)
     .bind(&generated.last_four)
+    .bind(expires_at)
     .fetch_one(&mut *tx)
     .await
     .map_err(|error| ApiError::internal(format!("db: {error}")))?;
     tx.commit()
         .await
         .map_err(|error| ApiError::internal(format!("db: {error}")))?;
-    let view = key_view(&inserted);
+    let view = key_view(&inserted, now);
     crate::audit::record(
         &state,
         Some(auth.user_id),
@@ -457,6 +525,211 @@ pub async fn create_api_key(
         StatusCode::CREATED,
         Json(json!({ "key": view, "secret": generated.plain })),
     ))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateApiKeyRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub expires_at: Option<Option<String>>,
+}
+
+/// `PATCH /v1/account/api-keys/{id}` — rename and/or change expiry.
+pub async fn update_api_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key_id): Path<Uuid>,
+    Json(request): Json<UpdateApiKeyRequest>,
+) -> ApiResult<Json<Value>> {
+    let auth = require_account_write(&state, &headers, "keys:write").await?;
+    mutation_allowed(&state, auth.user_id, "api-key-update").await?;
+    if request.name.is_none() && request.expires_at.is_none() {
+        return Err(ApiError::bad_request(
+            "invalid_update",
+            "Informe ao menos uma alteração para salvar.",
+        ));
+    }
+    let now = Utc::now();
+    let name_patch = match request.name.as_deref() {
+        Some(raw) => Some(normalize_api_key_name(raw)?),
+        None => None,
+    };
+    let expires_at_patch = match request.expires_at {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => Some(Some(parse_api_key_expiry(&raw, now)?)),
+    };
+
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    let row = sqlx::query(
+        "SELECT name, expires_at, admin_disabled_at, revoked_at
+           FROM api_keys
+          WHERE id = $1 AND user_id = $2
+          FOR UPDATE",
+    )
+    .bind(key_id)
+    .bind(auth.user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    let Some(row) = row else {
+        return Err(ApiError::not_found(
+            "api_key_not_found",
+            "API key não encontrada ou já revogada.",
+        ));
+    };
+    if row.get::<Option<DateTime<Utc>>, _>("revoked_at").is_some() {
+        return Err(ApiError::not_found(
+            "api_key_not_found",
+            "API key não encontrada ou já revogada.",
+        ));
+    }
+    let old_expires_at: Option<DateTime<Utc>> = row.get("expires_at");
+    if old_expires_at.is_some_and(|expires| expires <= now) {
+        return Err(ApiError::conflict(
+            "api_key_expired",
+            "API key expirada não pode ser reativada. Crie uma nova.",
+        ));
+    }
+    if row
+        .get::<Option<DateTime<Utc>>, _>("admin_disabled_at")
+        .is_some()
+    {
+        return Err(ApiError::forbidden(
+            "api_key_disabled",
+            "Esta API key foi desativada por um administrador.",
+        ));
+    }
+    let old_name: String = row.get("name");
+    let new_name = name_patch.unwrap_or(old_name);
+    let new_expires_at = expires_at_patch.unwrap_or(old_expires_at);
+    let updated = sqlx::query(
+        "UPDATE api_keys
+            SET name = $2, expires_at = $3
+          WHERE id = $1
+          RETURNING id, name, key_prefix, last_four, scopes, created_at, last_used_at,
+                    expires_at, revoked_at, admin_disabled_at",
+    )
+    .bind(key_id)
+    .bind(&new_name)
+    .bind(new_expires_at)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    tx.commit()
+        .await
+        .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    let view = key_view(&updated, Utc::now());
+    crate::audit::record(
+        &state,
+        Some(auth.user_id),
+        "api_key.updated",
+        None,
+        None,
+        json!({
+            "apiKeyId": key_id,
+            "name": view.name,
+            "expiresAt": view.expires_at,
+        }),
+    )
+    .await;
+    Ok(Json(json!({ "key": view })))
+}
+
+/// `POST /v1/account/api-keys/{id}/rotate` — replaces the secret in place.
+pub async fn rotate_api_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let auth = require_account_write(&state, &headers, "keys:write").await?;
+    mutation_allowed(&state, auth.user_id, "api-key-rotate").await?;
+    let generated =
+        generate_api_key().map_err(|error| ApiError::internal(format!("key: {error}")))?;
+    let now = Utc::now();
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    let row = sqlx::query(
+        "SELECT expires_at, admin_disabled_at, revoked_at
+           FROM api_keys
+          WHERE id = $1 AND user_id = $2
+          FOR UPDATE",
+    )
+    .bind(key_id)
+    .bind(auth.user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    let Some(row) = row else {
+        return Err(ApiError::not_found(
+            "api_key_not_found",
+            "API key não encontrada ou já revogada.",
+        ));
+    };
+    if row.get::<Option<DateTime<Utc>>, _>("revoked_at").is_some() {
+        return Err(ApiError::not_found(
+            "api_key_not_found",
+            "API key não encontrada ou já revogada.",
+        ));
+    }
+    if row
+        .get::<Option<DateTime<Utc>>, _>("expires_at")
+        .is_some_and(|expires| expires <= now)
+    {
+        return Err(ApiError::conflict(
+            "api_key_expired",
+            "API key expirada não pode ser rotacionada. Crie uma nova.",
+        ));
+    }
+    if row
+        .get::<Option<DateTime<Utc>>, _>("admin_disabled_at")
+        .is_some()
+    {
+        return Err(ApiError::forbidden(
+            "api_key_disabled",
+            "Esta API key foi desativada por um administrador.",
+        ));
+    }
+    let updated = sqlx::query(
+        "UPDATE api_keys
+            SET key_prefix = $2, key_hash = $3, last_four = $4, last_used_at = NULL
+          WHERE id = $1
+          RETURNING id, name, key_prefix, last_four, scopes, created_at, last_used_at,
+                    expires_at, revoked_at, admin_disabled_at",
+    )
+    .bind(key_id)
+    .bind(&generated.prefix)
+    .bind(&generated.hash)
+    .bind(&generated.last_four)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    tx.commit()
+        .await
+        .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    let view = key_view(&updated, Utc::now());
+    crate::audit::record(
+        &state,
+        Some(auth.user_id),
+        "api_key.rotated",
+        None,
+        None,
+        json!({ "apiKeyId": key_id }),
+    )
+    .await;
+    Ok(Json(json!({
+        "key": view,
+        "secret": generated.plain,
+    })))
 }
 
 /// `DELETE /v1/account/api-keys/{id}`.
@@ -554,5 +827,50 @@ mod tests {
         );
         assert!(validate_limit("x", Some(MAX_LIMIT_CREDIT_MICROS + 1)).is_err());
         assert!(validate_limit("x", Some(-1)).is_err());
+    }
+
+    #[test]
+    fn api_key_create_distinguishes_omitted_null_and_explicit_expiry() {
+        let omitted: CreateApiKeyRequest =
+            serde_json::from_value(json!({ "name": "Padrão" })).unwrap();
+        assert!(omitted.expires_at.is_none());
+
+        let never: CreateApiKeyRequest =
+            serde_json::from_value(json!({ "name": "Eterna", "expiresAt": null })).unwrap();
+        assert_eq!(never.expires_at, Some(None));
+
+        let explicit: CreateApiKeyRequest = serde_json::from_value(json!({
+            "name": "Curta",
+            "expiresAt": "2030-01-02T03:04:05Z"
+        }))
+        .unwrap();
+        assert_eq!(
+            explicit.expires_at,
+            Some(Some("2030-01-02T03:04:05Z".to_string()))
+        );
+    }
+
+    #[test]
+    fn api_key_name_and_expiry_are_validated() {
+        assert_eq!(
+            normalize_api_key_name("  Notebook do trabalho  ").unwrap(),
+            "Notebook do trabalho"
+        );
+        assert!(normalize_api_key_name("   ").is_err());
+        assert!(normalize_api_key_name(&"a".repeat(65)).is_err());
+        assert!(normalize_api_key_name("nome\u{0007}inválido").is_err());
+
+        let now = DateTime::parse_from_rfc3339("2026-12-29T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let exact_minimum = (now + Duration::minutes(5)).to_rfc3339();
+        assert_eq!(
+            parse_api_key_expiry(&exact_minimum, now).unwrap(),
+            now + Duration::minutes(5)
+        );
+        let too_soon = (now + Duration::minutes(4)).to_rfc3339();
+        let error = parse_api_key_expiry(&too_soon, now).unwrap_err();
+        assert_eq!(error.code, "invalid_expiry");
+        assert!(parse_api_key_expiry("not-a-date", now).is_err());
     }
 }

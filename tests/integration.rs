@@ -4725,6 +4725,343 @@ async fn admin_manages_users_credits_quota_and_audit() {
 }
 
 #[tokio::test]
+async fn user_manages_api_key_expiry_and_rotation() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let user = bootstrap_user(&env, "api-key-lifecycle@example.com").await;
+    let auth = bearer(&user.access_token);
+    let origin = "http://localhost:3000";
+    let write_headers = [
+        ("cookie", user.cookie.as_str()),
+        ("origin", origin),
+        ("x-zylara-csrf", "1"),
+    ];
+    let now = Utc::now();
+
+    // Explicit expiry (10 days), omitted expiry (365-day default) and never.
+    let ten_days = now + chrono::Duration::days(10);
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/account/api-keys",
+            &json!({ "name": "Curta", "expiresAt": ten_days.to_rfc3339() }),
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+    let created: Value = serde_json::from_slice(&body).unwrap();
+    let short_id = created["key"]["id"].as_str().unwrap().to_string();
+    let short_secret = created["secret"].as_str().unwrap().to_string();
+    let short_prefix = created["key"]["keyPrefix"].as_str().unwrap().to_string();
+    assert_eq!(created["key"]["status"], "active");
+    let short_expiry = DateTime::parse_from_rfc3339(
+        created["key"]["expiresAt"].as_str().expect("expiresAt"),
+    )
+    .unwrap()
+    .with_timezone(&Utc);
+    assert!((short_expiry - ten_days).num_seconds().abs() < 5);
+
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/account/api-keys",
+            &json!({ "name": "Padrão" }),
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+    let default_created: Value = serde_json::from_slice(&body).unwrap();
+    let default_id = default_created["key"]["id"].as_str().unwrap().to_string();
+    let default_expiry = DateTime::parse_from_rfc3339(
+        default_created["key"]["expiresAt"]
+            .as_str()
+            .expect("default expiry"),
+    )
+    .unwrap()
+    .with_timezone(&Utc);
+    assert!(default_expiry > now + chrono::Duration::days(364));
+    assert!(default_expiry < now + chrono::Duration::days(366));
+
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/account/api-keys",
+            &json!({ "name": "Eterna", "expiresAt": null }),
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+    let never_created: Value = serde_json::from_slice(&body).unwrap();
+    let never_id = never_created["key"]["id"].as_str().unwrap().to_string();
+    assert!(never_created["key"]["expiresAt"].is_null());
+    assert_eq!(never_created["key"]["status"], "active");
+
+    for invalid_expiry in [
+        (now - chrono::Duration::days(1)).to_rfc3339(),
+        (now + chrono::Duration::seconds(60)).to_rfc3339(),
+    ] {
+        let (status, _, body) = send(
+            &env.app,
+            post_json_request(
+                "/v1/account/api-keys",
+                &json!({ "name": "Inválida", "expiresAt": invalid_expiry }),
+                &[("authorization", &auth)],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(response_error_code(&body), "invalid_expiry");
+    }
+
+    // PATCH: empty payload, CSRF enforcement, never expiry and future expiry.
+    let short_uri = format!("/v1/account/api-keys/{short_id}");
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(&short_uri, &json!({}), &[("authorization", &auth)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response_error_code(&body), "invalid_update");
+
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &short_uri,
+            &json!({ "name": "Renomeada", "expiresAt": null }),
+            &[("cookie", &user.cookie), ("origin", origin)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "invalid_csrf");
+
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &short_uri,
+            &json!({ "name": "Renomeada", "expiresAt": null }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let renamed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(renamed["key"]["name"], "Renomeada");
+    assert!(renamed["key"]["expiresAt"].is_null());
+    assert_eq!(renamed["key"]["keyPrefix"], short_prefix);
+
+    let twenty_days = Utc::now() + chrono::Duration::days(20);
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &short_uri,
+            &json!({ "expiresAt": twenty_days.to_rfc3339() }),
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let patched: Value = serde_json::from_slice(&body).unwrap();
+    let patched_expiry =
+        DateTime::parse_from_rfc3339(patched["key"]["expiresAt"].as_str().expect("expiresAt"))
+            .unwrap()
+            .with_timezone(&Utc);
+
+    // An expired key stays visible with includeExpired=true but cannot be revived.
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/account/api-keys",
+            &json!({
+                "name": "Expirada",
+                "expiresAt": (now + chrono::Duration::days(1)).to_rfc3339()
+            }),
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let expiring: Value = serde_json::from_slice(&body).unwrap();
+    let expired_id = expiring["key"]["id"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE api_keys SET expires_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(Uuid::parse_str(&expired_id).unwrap())
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    let (status, list) =
+        path_parameter_get(&env.app, "/v1/account/api-keys", &user.access_token).await;
+    assert_eq!(status, StatusCode::OK);
+    let active_items = list["items"].as_array().unwrap();
+    assert_eq!(active_items.len(), 3);
+    assert!(active_items.iter().all(|item| item["status"] == "active"));
+    assert!(!active_items
+        .iter()
+        .any(|item| item["id"] == expired_id.as_str()));
+
+    let (status, list_all) = path_parameter_get(
+        &env.app,
+        "/v1/account/api-keys?includeExpired=true",
+        &user.access_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let all_items = list_all["items"].as_array().unwrap();
+    assert_eq!(all_items.len(), 4);
+    assert_eq!(all_items.last().unwrap()["id"], expired_id.as_str());
+    assert_eq!(all_items.last().unwrap()["status"], "expired");
+
+    let expired_uri = format!("/v1/account/api-keys/{expired_id}");
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &expired_uri,
+            &json!({ "name": "Tentar reviver", "expiresAt": null }),
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "api_key_expired");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &format!("{expired_uri}/rotate"),
+            &json!({}),
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "api_key_expired");
+
+    // Rotation replaces the secret in place, preserving id, name and expiry.
+    let rotate_uri = format!("/v1/account/api-keys/{short_id}/rotate");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(&rotate_uri, &json!({}), &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let rotated: Value = serde_json::from_slice(&body).unwrap();
+    let rotated_secret = rotated["secret"].as_str().unwrap().to_string();
+    assert_ne!(rotated_secret, short_secret);
+    assert_eq!(rotated["key"]["id"], short_id.as_str());
+    assert_eq!(rotated["key"]["name"], "Renomeada");
+    assert_ne!(rotated["key"]["keyPrefix"], short_prefix.as_str());
+    let rotated_expiry =
+        DateTime::parse_from_rfc3339(rotated["key"]["expiresAt"].as_str().expect("expiresAt"))
+            .unwrap()
+            .with_timezone(&Utc);
+    assert_eq!(rotated_expiry, patched_expiry);
+
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/models", &[("authorization", &bearer(&short_secret))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(response_error_code(&body), "invalid_api_key");
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/models", &[("authorization", &bearer(&rotated_secret))]),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(response_error_code(&body), "catalog_not_ready");
+
+    // Admin-disabled keys are listed as disabled and cannot be edited or rotated.
+    sqlx::query("UPDATE api_keys SET admin_disabled_at = now() WHERE id = $1")
+        .bind(Uuid::parse_str(&default_id).unwrap())
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let (_, list_all) = path_parameter_get(
+        &env.app,
+        "/v1/account/api-keys?includeExpired=true",
+        &user.access_token,
+    )
+    .await;
+    let disabled = list_all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == default_id.as_str())
+        .expect("disabled key listed");
+    assert_eq!(disabled["status"], "disabled");
+    let default_uri = format!("/v1/account/api-keys/{default_id}");
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &default_uri,
+            &json!({ "name": "Bloqueada" }),
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "api_key_disabled");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &format!("{default_uri}/rotate"),
+            &json!({}),
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "api_key_disabled");
+
+    // Expired keys can still be revoked and disappear from every listing.
+    let (status, _, _) = send(
+        &env.app,
+        delete_request(&expired_uri, &[("authorization", &auth)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = send(
+        &env.app,
+        delete_request(&expired_uri, &[("authorization", &auth)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(response_error_code(&body), "api_key_not_found");
+    let (_, list_all) = path_parameter_get(
+        &env.app,
+        "/v1/account/api-keys?includeExpired=true",
+        &user.access_token,
+    )
+    .await;
+    assert!(!list_all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"] == expired_id.as_str()));
+    assert!(list_all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"] == never_id.as_str()));
+}
+
+#[tokio::test]
 async fn admin_manages_all_api_keys_without_exposing_secrets() {
     let _guard = test_lock().lock().await;
     let Some(env) = setup_env(false).await else {

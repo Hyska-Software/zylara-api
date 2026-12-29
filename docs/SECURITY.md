@@ -104,7 +104,7 @@ confirmar que não há ciphertexts usando-a (prefixo `v1:<key_id>:`).
 | `rate_limit_buckets` | janela corrente | a cada hora |
 | `oauth_access_tokens` | 15 minutos | expiração lógica; linha permanece para auditoria |
 | `oauth_refresh_tokens` | 30 dias deslizantes por rotação | revogação lógica; família revogada em reuso/revoke/reset |
-| `api_keys` | 365 dias | revogação lógica; `expires_at` impede uso |
+| `api_keys` | 365 dias por padrão; validade configurável pelo usuário (presets, data personalizada ou `NULL` = sem expiração) | revogação lógica; `expires_at` impede uso; chaves expiradas não podem ser reativadas |
 | `usage_records`, `credit_ledger` | obrigação financeira/contratual | não apagar automaticamente; anonimizar apenas se exigido legalmente |
 | `security_audit_log` | 1 ano (recomendado) | política do operador; IP/User-Agent apenas como hash |
 | `active_logs` | `ACTIVE_LOG_RETENTION_DAYS` (padrão 30 dias) | `cleanup_active_logs` horário por `occurred_at`; sem corpos/segredos, IP/UA como hash |

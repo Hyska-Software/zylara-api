@@ -247,7 +247,11 @@ fn api_routes() -> Router<AppState> {
         )
         .route(
             "/v1/account/api-keys/{id}",
-            delete(account::handlers::revoke_api_key),
+            delete(account::handlers::revoke_api_key).patch(account::handlers::update_api_key),
+        )
+        .route(
+            "/v1/account/api-keys/{id}/rotate",
+            post(account::handlers::rotate_api_key),
         )
         .route("/v1/account/usage", get(usage::handlers::list_usage))
         .route(
