@@ -393,6 +393,7 @@ async fn proxy_inner(
     let protocol = request.protocol;
 
     let api_auth = require_api_key(state, headers).await?;
+    crate::api_keys::enforce_usage_limit(&state.pool, &api_auth).await?;
     let allowed = crate::rate_limit::check_shared(
         &state.pool,
         &state.config.crypto,

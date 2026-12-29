@@ -7,7 +7,7 @@ Serviço Rust (Axum + SQLx/Postgres) que dá suporte ao provedor nativo **Zylara
 - compra de créditos via **Stripe Checkout** com webhooks assinados e idempotentes (refund/dispute ajustam o saldo);
 - catálogo de modelos sincronizado a partir das **APIs oficiais** dos provedores (OpenAI, Anthropic, Google, DeepSeek e Moonshot);
 - gateway de inferência que fala os protocolos nativos (`openai-chat`, `openai-responses`, `anthropic`, `google`) sem tradução, com tee de uso e liquidação por preço de tabela em dólar;
-- **console administrativo privado** (`/v1/admin/*` e `/admin` no LuminaSite) com login por duas chaves (K1 + TOTP), sessão host-only, CSRF por sessão, lockout, reautenticação para ações críticas, auditoria append-only e gestão de usuários, créditos, modelos e provedores.
+- **console administrativo privado** (`/v1/admin/*` e `/admin` no LuminaSite) com login por duas chaves (K1 + TOTP), sessão host-only, CSRF por sessão, lockout, reautenticação para ações críticas, auditoria append-only e gestão de usuários, créditos, API keys (metadados, status, expiração e limite de gasto; sem acesso ao segredo), modelos e provedores.
 
 O console web (`/billing`, `/api-keys` e `/usage`) vive no LuminaSite e consome os mesmos endpoints JSON usando a sessão web do navegador (cookie `HttpOnly` + CORS com credenciais e header `x-zylara-csrf` nas mutações). O app desktop e a API compartilham o contrato descrito em [`docs/API.md`](docs/API.md).
 
@@ -122,7 +122,7 @@ docker compose -f docker-compose.prod.yml exec api admin unlock <admin-id>
 docker compose -f docker-compose.prod.yml exec api admin list
 ```
 
-O bundle contém a chave de acesso `zyl_adm_…` (K1) e o segredo TOTP (K2) + URI `otpauth://`. K1 fica só como hash Argon2id; K2 é cifrado com AES-256-GCM no keyring. O login exige as duas chaves e `Origin` do site; após 5 falhas o operador é bloqueado por 15 min. A sessão expira em 15 min de inatividade / 8 h absolutas e ações críticas (créditos, status, exclusão) pedem reautenticação de 5 min. `ADMIN_ALLOWED_CIDRS` é opcional (recomendado em produção); sem ele qualquer IP alcança as rotas, mas ainda precisa das duas chaves. O console só funciona com `PUBLIC_WEB_URL` e `PUBLIC_API_URL` same-site (ex.: `www.zylara.dev` e `api.zylara.dev`). Detalhes em [`docs/API.md`](docs/API.md#5-console-administrativo-privado-v1admin) e [`docs/SECURITY.md`](docs/SECURITY.md).
+O bundle contém a chave de acesso `zyl_adm_…` (K1) e o segredo TOTP (K2) + URI `otpauth://`. K1 fica só como hash Argon2id; K2 é cifrado com AES-256-GCM no keyring. O login exige as duas chaves e `Origin` do site; após 5 falhas o operador é bloqueado por 15 min. A sessão expira em 15 min de inatividade / 8 h absolutas e ações críticas (créditos, status, exclusão e alterações/revogação de API keys) pedem reautenticação de 5 min. `ADMIN_ALLOWED_CIDRS` é opcional (recomendado em produção); sem ele qualquer IP alcança as rotas, mas ainda precisa das duas chaves. O console só funciona com `PUBLIC_WEB_URL` e `PUBLIC_API_URL` same-site (ex.: `www.zylara.dev` e `api.zylara.dev`). Detalhes em [`docs/API.md`](docs/API.md#5-console-administrativo-privado-v1admin) e [`docs/SECURITY.md`](docs/SECURITY.md).
 
 Modelos e provedores têm kill switch próprio: `upstream_models.admin_enabled` e `upstream_admin_state` não são sobrescritos pelo sync diário; modelo desligado some de `/v1/models` (404 na inferência) e provedor desligado aparece como `disabled` (503 `model_unavailable`).
 

@@ -12,6 +12,7 @@
 
 pub mod account;
 pub mod admin;
+pub mod api_keys;
 pub mod audit;
 pub mod auth;
 pub mod billing;

@@ -5,6 +5,7 @@
 //! on mutations, and can be restricted to an operator network with
 //! `ADMIN_ALLOWED_CIDRS`.
 
+pub mod api_keys;
 pub mod audit;
 pub mod auth;
 pub mod credits;
@@ -49,6 +50,15 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/v1/admin/users/{id}/revoke-api-keys",
             post(users::revoke_api_keys),
+        )
+        .route("/v1/admin/api-keys", get(api_keys::list_api_keys))
+        .route(
+            "/v1/admin/api-keys/{id}",
+            get(api_keys::get_api_key).patch(api_keys::update_api_key),
+        )
+        .route(
+            "/v1/admin/api-keys/{id}/revoke",
+            post(api_keys::revoke_api_key),
         )
         .route(
             "/v1/admin/users/{id}/ledger",

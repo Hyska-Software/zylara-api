@@ -142,6 +142,7 @@ pub async fn list_users(
                     SELECT COUNT(*)::BIGINT
                       FROM api_keys k
                      WHERE k.user_id = u.id AND k.revoked_at IS NULL
+                       AND k.admin_disabled_at IS NULL
                        AND (k.expires_at IS NULL OR k.expires_at > now())
                 ) AS active_api_keys
            FROM users u
@@ -208,34 +209,7 @@ pub async fn list_users(
 }
 
 async fn load_api_keys(state: &AppState, user_id: Uuid) -> ApiResult<Vec<Value>> {
-    let rows = sqlx::query(
-        "SELECT id, name, key_prefix, last_four, scopes, created_at, last_used_at,
-                expires_at, revoked_at
-           FROM api_keys
-          WHERE user_id = $1
-          ORDER BY created_at DESC
-          LIMIT 50",
-    )
-    .bind(user_id)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(db_error)?;
-    Ok(rows
-        .iter()
-        .map(|row| {
-            json!({
-                "id": row.get::<Uuid, _>("id"),
-                "name": row.get::<String, _>("name"),
-                "keyPrefix": row.get::<String, _>("key_prefix"),
-                "lastFour": row.get::<String, _>("last_four"),
-                "scopes": row.get::<Vec<String>, _>("scopes"),
-                "createdAt": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
-                "lastUsedAt": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_used_at"),
-                "expiresAt": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("expires_at"),
-                "revokedAt": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("revoked_at"),
-            })
-        })
-        .collect())
+    crate::admin::api_keys::keys_for_user(state, user_id, 50).await
 }
 
 async fn load_sessions(state: &AppState, user_id: Uuid) -> ApiResult<Vec<Value>> {

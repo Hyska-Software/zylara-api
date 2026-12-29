@@ -4003,6 +4003,308 @@ async fn admin_manages_users_credits_quota_and_audit() {
 }
 
 #[tokio::test]
+async fn admin_manages_all_api_keys_without_exposing_secrets() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let creds = seed_admin(&env, "Owner").await;
+    let (cookie, csrf, _) = admin_login_success(&env, &creds).await;
+    let write_headers = admin_write_headers(&cookie, &csrf);
+    let user = bootstrap_user(&env, "admin-api-keys@example.com").await;
+    let secret = insert_active_api_key(&env, user.user_id).await;
+    let (key_id, key_hash): (Uuid, String) =
+        sqlx::query_as("SELECT id, key_hash FROM api_keys WHERE user_id = $1")
+            .bind(user.user_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+
+    // Exact owner e-mail search lists metadata only; the secret/hash never appear.
+    let (status, _, body) = send(
+        &env.app,
+        get_request(
+            "/v1/admin/api-keys?query=admin-api-keys%40example.com",
+            &[("cookie", &cookie)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let list_text = String::from_utf8_lossy(&body);
+    assert!(!list_text.contains(&secret));
+    assert!(!list_text.contains(&key_hash));
+    let list: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["counts"]["active"], 1);
+    let item = &list["items"][0];
+    assert_eq!(item["id"], key_id.to_string());
+    assert_eq!(item["status"], "active");
+    assert_eq!(item["usageLimitMicros"], Value::Null);
+    assert_eq!(item["userEmailMasked"], "a***@example.com");
+    assert!(item.get("keyHash").is_none());
+    assert!(item.get("secret").is_none());
+
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/api-keys?status=bogus", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response_error_code(&body), "invalid_filter");
+
+    let detail_uri = format!("/v1/admin/api-keys/{key_id}");
+    let (status, _, body) = send(&env.app, get_request(&detail_uri, &[("cookie", &cookie)])).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let detail_text = String::from_utf8_lossy(&body);
+    assert!(!detail_text.contains(&secret));
+    assert!(!detail_text.contains(&key_hash));
+    let detail: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(detail["key"]["id"], key_id.to_string());
+    assert_eq!(detail["usage"]["currentPeriodMicros"], 0);
+
+    // Mutations require both the admin session and a recent two-key reauth.
+    sqlx::query(
+        "UPDATE admin_sessions SET reauth_at = now() - interval '10 minutes' WHERE admin_id = $1",
+    )
+    .bind(creds.id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &detail_uri,
+            &json!({ "name": "Chave renomeada", "reason": "Revisão administrativa" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_reauth_required");
+    sqlx::query("UPDATE admin_sessions SET reauth_at = now() WHERE admin_id = $1")
+        .bind(creds.id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    // Invalid payloads fail with stable codes.
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(&detail_uri, &json!({ "name": "x" }), &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response_error_code(&body), "invalid_reason");
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &detail_uri,
+            &json!({ "usageLimitMicros": -1, "reason": "teste" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response_error_code(&body), "invalid_usage_limit");
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &detail_uri,
+            &json!({ "expiresAt": "not-a-date", "reason": "teste" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response_error_code(&body), "invalid_expiry");
+
+    // Rename, disable and configure a daily spending cap in one update.
+    let future_expiry = (Utc::now() + chrono::Duration::days(30)).to_rfc3339();
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &detail_uri,
+            &json!({
+                "name": "Chave renomeada",
+                "enabled": false,
+                "expiresAt": future_expiry,
+                "usageLimitMicros": 200,
+                "usageLimitPeriod": "daily",
+                "reason": "Revisão administrativa",
+            }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let patched: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(patched["key"]["name"], "Chave renomeada");
+    assert_eq!(patched["key"]["status"], "disabled");
+    assert_eq!(patched["key"]["usageLimitMicros"], 200);
+    assert_eq!(patched["key"]["usageLimitPeriod"], "daily");
+    assert!(patched["key"]["adminDisabledAt"].is_string());
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/models", &[("authorization", &bearer(&secret))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "api_key_disabled");
+
+    // Reactivate; a settled charge reaching the cap blocks inference with 402.
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &detail_uri,
+            &json!({
+                "enabled": true,
+                "usageLimitMicros": 200,
+                "usageLimitPeriod": "daily",
+                "reason": "Liberar novamente",
+            }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let enabled: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(enabled["key"]["status"], "active");
+    sqlx::query(
+        "INSERT INTO usage_records
+            (id, request_id, user_id, api_key_id, upstream, model_id, protocol, status,
+             input_tokens, output_tokens, cost_micro_usd)
+         VALUES ($1, 'admin-api-key-limit-1', $2, $3, 'openai', 'gpt-test', 'openai-chat',
+                 'completed', 10, 5, 200)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(user.user_id)
+    .bind(key_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/chat/completions",
+            &json!({ "model": "anything", "messages": [{ "role": "user", "content": "hi" }] }),
+            &[("authorization", &bearer(&secret))],
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::PAYMENT_REQUIRED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(response_error_code(&body), "api_key_limit_exceeded");
+    let (_, _, body) = send(&env.app, get_request(&detail_uri, &[("cookie", &cookie)])).await;
+    let detail: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(detail["key"]["usageSpentMicros"], 200);
+    assert_eq!(detail["key"]["limitExceeded"], true);
+    assert_eq!(detail["usage"]["last30d"]["spentMicros"], 200);
+
+    // Explicit null clears the limit and a new period is accepted.
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &detail_uri,
+            &json!({
+                "usageLimitMicros": null,
+                "usageLimitPeriod": "total",
+                "reason": "Remover limite",
+            }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let cleared: Value = serde_json::from_slice(&body).unwrap();
+    assert!(cleared["key"]["usageLimitMicros"].is_null());
+    assert_eq!(cleared["key"]["usageLimitPeriod"], "total");
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/models", &[("authorization", &bearer(&secret))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response_error_code(&body), "catalog_not_ready");
+
+    // Revocation is permanent: repeat revoke and edits are rejected.
+    let revoke_uri = format!("/v1/admin/api-keys/{key_id}/revoke");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &revoke_uri,
+            &json!({ "reason": "Abuso confirmado" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            &revoke_uri,
+            &json!({ "reason": "Abuso confirmado" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "api_key_revoked");
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &detail_uri,
+            &json!({ "name": "x", "reason": "teste" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "api_key_revoked");
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/models", &[("authorization", &bearer(&secret))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(response_error_code(&body), "invalid_api_key");
+
+    // Audit captures every action and never stores key material.
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/audit?perPage=100", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let audit_text = String::from_utf8_lossy(&body);
+    assert!(!audit_text.contains(&secret));
+    assert!(!audit_text.contains(&key_hash));
+    let audit: Value = serde_json::from_slice(&body).unwrap();
+    let actions: Vec<&str> = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    for expected in [
+        "admin.api_key.viewed",
+        "admin.api_key.disabled",
+        "admin.api_key.updated",
+        "admin.api_key.enabled",
+        "admin.api_key.revoked",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "audit action missing: {expected} (got {actions:?})"
+        );
+    }
+}
+
+#[tokio::test]
 async fn admin_model_and_provider_toggles_affect_gateway_and_ip_gate_returns_404() {
     let _guard = test_lock().lock().await;
     let Some(env) = setup_env(false).await else {

@@ -79,6 +79,7 @@ pub async fn overview(State(state): State<AppState>, headers: HeaderMap) -> ApiR
            FROM api_keys k
            JOIN users u ON u.id = k.user_id
           WHERE u.status = 'active' AND k.revoked_at IS NULL
+            AND k.admin_disabled_at IS NULL
             AND (k.expires_at IS NULL OR k.expires_at > now())",
     )
     .fetch_one(&state.pool)

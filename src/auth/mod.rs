@@ -8,6 +8,7 @@ pub mod session;
 pub mod tokens;
 
 use axum::http::{header, HeaderMap};
+use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -57,6 +58,8 @@ pub struct ApiKeyAuth {
     pub user_id: Uuid,
     pub api_key_id: Uuid,
     pub scopes: Vec<String>,
+    pub usage_limit_micro_usd: Option<i64>,
+    pub usage_limit_period: String,
 }
 
 pub fn has_scope(scopes: &[String], required: &str) -> bool {
@@ -268,8 +271,18 @@ pub async fn require_api_key(state: &AppState, headers: &HeaderMap) -> ApiResult
         .ok_or_else(|| ApiError::unauthorized("invalid_api_key", "API key ausente."))?;
     let (prefix, full) = parse_api_key(&raw)
         .ok_or_else(|| ApiError::unauthorized("invalid_api_key", "API key inválida."))?;
-    let row: Option<(Uuid, Uuid, String, Vec<String>, String)> = sqlx::query_as(
-        "SELECT k.id, k.user_id, k.key_hash, k.scopes, u.status
+    let row: Option<(
+        Uuid,
+        Uuid,
+        String,
+        Vec<String>,
+        String,
+        Option<DateTime<Utc>>,
+        Option<i64>,
+        String,
+    )> = sqlx::query_as(
+        "SELECT k.id, k.user_id, k.key_hash, k.scopes, u.status, k.admin_disabled_at,
+                k.usage_limit_micro_usd, k.usage_limit_period
            FROM api_keys k
            JOIN users u ON u.id = k.user_id
           WHERE k.key_prefix = $1
@@ -280,13 +293,28 @@ pub async fn require_api_key(state: &AppState, headers: &HeaderMap) -> ApiResult
     .fetch_optional(&state.pool)
     .await
     .map_err(|error| ApiError::internal(format!("db: {error}")))?;
-    let (api_key_id, user_id, key_hash, scopes, status) = row.ok_or_else(|| {
+    let (
+        api_key_id,
+        user_id,
+        key_hash,
+        scopes,
+        status,
+        admin_disabled_at,
+        usage_limit_micro_usd,
+        usage_limit_period,
+    ) = row.ok_or_else(|| {
         ApiError::unauthorized("invalid_api_key", "API key inválida ou revogada.")
     })?;
     if status != "active" || !constant_time_eq(&key_hash, &sha256_hex(&full)) {
         return Err(ApiError::unauthorized(
             "invalid_api_key",
             "API key inválida ou revogada.",
+        ));
+    }
+    if admin_disabled_at.is_some() {
+        return Err(ApiError::forbidden(
+            "api_key_disabled",
+            "Esta API key foi desativada por um administrador.",
         ));
     }
     let _ = sqlx::query("UPDATE api_keys SET last_used_at = now() WHERE id = $1")
@@ -304,6 +332,8 @@ pub async fn require_api_key(state: &AppState, headers: &HeaderMap) -> ApiResult
         user_id,
         api_key_id,
         scopes,
+        usage_limit_micro_usd,
+        usage_limit_period,
     })
 }
 
