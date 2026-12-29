@@ -717,6 +717,16 @@ impl SyncSchedule {
     }
 }
 
+/// Next scheduled run for a daily sync kind (`catalog` or `prices`).
+pub fn next_sync_at(kind: &str, config: &Config, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let hour = match kind {
+        SYNC_KIND_CATALOG => config.catalog_sync_hour,
+        SYNC_KIND_PRICES => config.price_sync_hour,
+        _ => return None,
+    };
+    Some(SyncSchedule::new(hour, config.sync_tz).next(now))
+}
+
 /// The two daily jobs. The catalog (models) runs first, then prices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DailyJob {
@@ -947,6 +957,26 @@ mod tests {
             new_york.previous(utc(2026, 3, 8, 12, 0)),
             utc(2026, 3, 8, 1, 0)
         );
+    }
+
+    #[test]
+    fn next_sync_at_maps_known_kinds_to_configured_schedules() {
+        let config = Config::for_tests(
+            "http://localhost:8080",
+            "postgres://test",
+            Vec::new(),
+            std::collections::HashMap::new(),
+        );
+        let now = utc(2026, 12, 23, 21, 0);
+        assert_eq!(
+            next_sync_at("catalog", &config, now),
+            Some(utc(2026, 12, 23, 22, 0))
+        );
+        assert_eq!(
+            next_sync_at("prices", &config, now),
+            Some(utc(2026, 12, 23, 23, 0))
+        );
+        assert_eq!(next_sync_at("unknown", &config, now), None);
     }
 
     #[test]

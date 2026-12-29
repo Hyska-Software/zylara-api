@@ -239,7 +239,7 @@ pub async fn healthz(State(state): State<AppState>) -> Response {
     json_response(status, body)
 }
 
-async fn compute_health(state: &AppState) -> (StatusCode, Value) {
+pub(crate) async fn compute_health(state: &AppState) -> (StatusCode, Value) {
     let now = Utc::now();
     let snapshot =
         match tokio::time::timeout(HEALTH_DB_TIMEOUT, collect_db_checks(&state.pool, now)).await {

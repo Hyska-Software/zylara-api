@@ -54,7 +54,8 @@ async fn reset_database(pool: &PgPool) {
                   credit_ledger, purchases, stripe_events, account_limits, usage_records,
                   upstream_models, model_prices, model_sync_runs, oauth_login_states,
                   rate_limit_buckets, security_audit_log, active_logs,
-                  admin_users, admin_sessions, admin_audit_log, upstream_admin_state
+                  admin_users, admin_sessions, admin_audit_log, upstream_admin_state,
+                  monitoring_alert_state, monitoring_evaluation
                   RESTART IDENTITY CASCADE",
     )
     .execute(pool)
@@ -4302,6 +4303,633 @@ async fn admin_manages_all_api_keys_without_exposing_secrets() {
             "audit action missing: {expected} (got {actions:?})"
         );
     }
+}
+
+#[tokio::test]
+async fn monitoring_snapshot_alerts_notify_and_acknowledge() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let creds = seed_admin(&env, "Owner").await;
+    let (cookie, csrf, _) = admin_login_success(&env, &creds).await;
+    let write_headers = admin_write_headers(&cookie, &csrf);
+    let user = bootstrap_user(&env, "monitor-user@example.com").await;
+    let user_id = user.user_id;
+
+    sqlx::query(
+        "INSERT INTO wallets (user_id, balance_micro_usd) VALUES ($1, 5000000)
+         ON CONFLICT (user_id) DO UPDATE SET balance_micro_usd = 5000000",
+    )
+    .bind(user_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO credit_ledger
+            (user_id, kind, amount_micro_usd, balance_after_micro_usd, reference_type,
+             reference_id, idempotency_key, metadata, created_at)
+         VALUES ($1, 'purchase', 5000000, 5000000, 'test', 'monitor',
+                 'monitor-ledger-1', '{}'::jsonb, now() - interval '2 hours')",
+    )
+    .bind(user_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO purchases
+            (id, user_id, pack_id, amount_cents, credits_micro_usd, currency, status,
+             paid_at, created_at, updated_at)
+         VALUES ($1, $2, 'monitor', 1000, 10000000, 'usd', 'paid',
+                 now() - interval '1 hour', now() - interval '1 hour', now())",
+    )
+    .bind(Uuid::new_v4())
+    .bind(user_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    let usage_rows: [(
+        &str,
+        &str,
+        &str,
+        &str,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<&str>,
+        i64,
+    ); 3] = [
+        (
+            "monitor-req-1",
+            "gpt-monitor",
+            "openai",
+            "completed",
+            100,
+            50,
+            1000,
+            Some(120),
+            Some(800),
+            None,
+            600,
+        ),
+        (
+            "monitor-req-2",
+            "gpt-monitor",
+            "openai",
+            "error",
+            0,
+            0,
+            0,
+            None,
+            Some(200),
+            Some("upstream_unavailable"),
+            7200,
+        ),
+        (
+            "monitor-req-3",
+            "claude-monitor",
+            "anthropic",
+            "completed",
+            20,
+            10,
+            500,
+            Some(200),
+            Some(900),
+            None,
+            172800,
+        ),
+    ];
+    for (
+        request_id,
+        model_id,
+        upstream,
+        status,
+        input_tokens,
+        output_tokens,
+        cost_micro_usd,
+        ttft_ms,
+        latency_ms,
+        error_code,
+        seconds_ago,
+    ) in usage_rows
+    {
+        sqlx::query(
+            "INSERT INTO usage_records
+                (id, request_id, user_id, upstream, model_id, protocol, status,
+                 input_tokens, output_tokens, cost_micro_usd, ttft_ms, latency_ms,
+                 error_code, created_at)
+             VALUES ($1, $2, $3, $4, $5, 'openai-responses', $6, $7, $8, $9, $10,
+                     $11, $12, now() - ($13::bigint * interval '1 second'))",
+        )
+        .bind(Uuid::new_v4())
+        .bind(request_id)
+        .bind(user_id)
+        .bind(upstream)
+        .bind(model_id)
+        .bind(status)
+        .bind(input_tokens)
+        .bind(output_tokens)
+        .bind(cost_micro_usd)
+        .bind(ttft_ms)
+        .bind(latency_ms)
+        .bind(error_code)
+        .bind(seconds_ago)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    }
+
+    for index in 0..22_i64 {
+        sqlx::query(
+            "INSERT INTO active_logs
+                (occurred_at, level, target, message, route, status, latency_ms,
+                 upstream, model_id)
+             VALUES (now() - interval '5 minutes', 'info', 'zylara_api::http',
+                     'http_request', '/v1/responses', 200, $1, 'openai', 'gpt-monitor')",
+        )
+        .bind(300 + index * 10)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    }
+    for _ in 0..2 {
+        sqlx::query(
+            "INSERT INTO active_logs
+                (occurred_at, level, target, message, route, status, latency_ms,
+                 upstream, model_id, error_code)
+             VALUES (now() - interval '5 minutes', 'error', 'zylara_api::http',
+                     'http_request', '/v1/responses', 502, 1200, 'openai', 'gpt-monitor',
+                     'upstream_unavailable')",
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    }
+    for (route, status, error_code) in [
+        ("/v1/chat/completions", 429, "rate_limited"),
+        ("/v1/responses", 401, "invalid_api_key"),
+        ("/v1/responses", 400, "invalid_request"),
+    ] {
+        sqlx::query(
+            "INSERT INTO active_logs
+                (occurred_at, level, target, message, route, status, latency_ms, error_code)
+             VALUES (now() - interval '3 hours', 'warn', 'zylara_api::http',
+                     'http_request', $1, $2, 150, $3)",
+        )
+        .bind(route)
+        .bind(status)
+        .bind(error_code)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    }
+
+    sqlx::query(
+        "INSERT INTO stripe_events
+            (event_id, event_type, received_at, status, attempts, locked_until, updated_at)
+         VALUES
+            ('evt_monitor_failed', 'checkout.session.completed', now() - interval '1 hour',
+             'failed', 2, NULL, now() - interval '5 minutes'),
+            ('evt_monitor_stuck', 'checkout.session.completed', now() - interval '30 minutes',
+             'processing', 1, now() - interval '20 minutes', now() - interval '20 minutes')",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO model_sync_runs (upstream, started_at, finished_at, status, error, kind)
+         VALUES ('openai', now() - interval '5 minutes', now() - interval '4 minutes',
+                 'error', 'falha simulada', 'catalog')",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO credit_holds
+            (id, user_id, request_id, amount_micro_usd, status, expires_at, created_at)
+         VALUES
+            ($1, $3, 'monitor-hold-stale', 500000, 'held',
+             now() - interval '2 hours', now() - interval '3 hours'),
+            ($2, $3, 'monitor-hold-active', 250000, 'held',
+             now() + interval '20 minutes', now())",
+    )
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(user_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    // Simulate a wallet/ledger mismatch after the consistent ledger entry.
+    sqlx::query("UPDATE wallets SET balance_micro_usd = 4900000 WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        sqlx::query(
+            "INSERT INTO admin_audit_log (action, metadata, created_at)
+             VALUES ('admin.auth.login_failed', '{}'::jsonb, now() - interval '1 minute')",
+        )
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    }
+
+    // A second AppState with alert e-mail enabled exercises the notification path.
+    let mut monitor_config = (*env.state.config).clone();
+    monitor_config.monitoring_alert_emails = vec!["ops-monitor@example.com".to_string()];
+    let monitor_state = AppState::with_http(
+        env.pool.clone(),
+        monitor_config,
+        env.mailer.clone(),
+        env.state.http.clone(),
+    );
+    let monitor_app = zylara_api::build_router(monitor_state.clone());
+    let alert_mail_count = || {
+        env.mailer
+            .sent()
+            .into_iter()
+            .filter(|mail| mail.to == "ops-monitor@example.com")
+            .count()
+    };
+
+    let (status, _, body) = send(
+        &monitor_app,
+        post_json_request("/v1/admin/monitoring/evaluate", &json!({}), &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let evaluated: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(evaluated["ok"], true);
+    assert_eq!(evaluated["alertsOpen"], 6);
+    assert_eq!(evaluated["notificationsSent"], 6);
+    assert_eq!(alert_mail_count(), 6);
+
+    // Immediate re-evaluation respects the cooldown.
+    let (status, _, body) = send(
+        &monitor_app,
+        post_json_request("/v1/admin/monitoring/evaluate", &json!({}), &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reevaluated: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reevaluated["alertsOpen"], 6);
+    assert_eq!(reevaluated["notificationsSent"], 0);
+    assert_eq!(alert_mail_count(), 6);
+
+    let (status, _, body) = send(
+        &monitor_app,
+        get_request("/v1/admin/monitoring?range=24h", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let snapshot_text = String::from_utf8_lossy(&body);
+    assert!(!snapshot_text.contains("monitor-user@example.com"));
+    assert!(!snapshot_text.contains("ops-monitor@example.com"));
+    let snapshot: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(snapshot["range"], "24h");
+    assert_eq!(snapshot["bucket"], "hour");
+    assert_eq!(snapshot["health"]["db"], "ok");
+    assert_eq!(snapshot["health"]["status"], "degraded");
+    assert_eq!(snapshot["jobs"]["sync"]["catalog"]["status"], "failed");
+    assert!(snapshot["jobs"]["sync"]["catalog"]["nextRunAt"].is_string());
+    assert_eq!(snapshot["jobs"]["sync"]["prices"]["status"], "never");
+    assert_eq!(snapshot["jobs"]["stripe"]["pending"], 1);
+    assert_eq!(snapshot["jobs"]["stripe"]["processing"], 1);
+    assert_eq!(snapshot["jobs"]["stripe"]["stuck"], 1);
+    assert_eq!(snapshot["jobs"]["stripe"]["failed24h"], 1);
+    assert_eq!(snapshot["jobs"]["holds"]["active"], 1);
+    assert_eq!(snapshot["jobs"]["holds"]["activeMicros"], 250_000);
+    assert_eq!(snapshot["jobs"]["holds"]["stale"], 1);
+    assert_eq!(snapshot["jobs"]["holds"]["staleMicros"], 500_000);
+
+    let traffic = &snapshot["traffic"];
+    assert_eq!(traffic["summary"]["requests"], 27);
+    assert_eq!(traffic["summary"]["errors"], 5);
+    assert_eq!(traffic["summary"]["clientErrors"], 3);
+    assert_eq!(traffic["summary"]["serverErrors"], 2);
+    assert_eq!(traffic["summary"]["costMicros"], 1000);
+    assert_eq!(traffic["summary"]["inputTokens"], 100);
+    assert_eq!(traffic["summary"]["outputTokens"], 50);
+    assert_eq!(traffic["summary"]["ttftP95Ms"], 120);
+    assert!(traffic["summary"]["latencyP95Ms"].is_number());
+    let traffic_points = traffic["series"].as_array().unwrap();
+    assert_eq!(traffic_points.len(), 24);
+    let series_requests: i64 = traffic_points
+        .iter()
+        .map(|point| point["requests"].as_i64().unwrap())
+        .sum();
+    assert_eq!(series_requests, 27);
+    let error_codes = traffic["errorCodes"].as_array().unwrap();
+    assert!(error_codes
+        .iter()
+        .any(|item| item["code"] == "upstream_unavailable" && item["count"] == 2));
+    assert!(error_codes
+        .iter()
+        .any(|item| item["code"] == "rate_limited" && item["count"] == 1));
+    assert!(traffic["models"].as_array().unwrap().iter().any(|item| {
+        item["modelId"] == "gpt-monitor" && item["requests"] == 2 && item["costMicros"] == 1000
+    }));
+    assert!(traffic["providers"].as_array().unwrap().iter().any(|item| {
+        item["provider"] == "openai" && item["requests"] == 2 && item["errors"] == 1
+    }));
+
+    let credits = &snapshot["credits"];
+    assert_eq!(credits["totalBalanceMicros"], 4_900_000);
+    assert_eq!(credits["totalHeldMicros"], 250_000);
+    assert_eq!(credits["totalAvailableMicros"], 4_650_000);
+    assert_eq!(credits["spent"]["last1hMicros"], 1000);
+    assert_eq!(credits["spent"]["last24hMicros"], 1000);
+    assert_eq!(credits["spent"]["last7dMicros"], 1500);
+    assert_eq!(credits["spent"]["last30dMicros"], 1500);
+    assert_eq!(credits["spent"]["rangeMicros"], 1000);
+    assert_eq!(credits["averageDailyBurnMicros"], 214);
+    assert_eq!(credits["runwayDays"], 4_650_000 / 214);
+    assert_eq!(credits["purchases"]["paidCount"], 1);
+    assert_eq!(credits["purchases"]["amountCents"], 1000);
+    assert_eq!(credits["purchases"]["creditsMicros"], 10_000_000);
+    let credit_points = credits["series"].as_array().unwrap();
+    assert_eq!(credit_points.len(), 24);
+    let purchased: i64 = credit_points
+        .iter()
+        .map(|point| point["purchasedMicros"].as_i64().unwrap())
+        .sum();
+    assert_eq!(purchased, 10_000_000);
+    assert_eq!(credits["reconciliation"]["checkedWallets"], 1);
+    assert_eq!(credits["reconciliation"]["mismatches"], 1);
+
+    let alerts = &snapshot["alerts"];
+    assert_eq!(alerts["counts"]["critical"], 4);
+    assert_eq!(alerts["counts"]["warning"], 2);
+    assert_eq!(alerts["counts"]["open"], 6);
+    assert_eq!(alerts["counts"]["acknowledged"], 0);
+    assert_eq!(alerts["notifications"]["emailRecipients"], 1);
+    assert_eq!(alerts["notifications"]["webhookConfigured"], false);
+    assert_eq!(alerts["evaluation"]["status"], "ok");
+    let alert_items = alerts["items"].as_array().unwrap();
+    assert_eq!(alert_items.len(), 6);
+    let alert_keys: Vec<&str> = alert_items
+        .iter()
+        .filter_map(|item| item["ruleKey"].as_str())
+        .collect();
+    for expected in [
+        "stripe_events_unhealthy",
+        "sync_catalog_unhealthy",
+        "inference_5xx_rate_high",
+        "credit_holds_stale",
+        "wallet_ledger_mismatch",
+        "admin_login_failures_high",
+    ] {
+        assert!(
+            alert_keys.contains(&expected),
+            "missing alert {expected}: {alert_keys:?}"
+        );
+    }
+    assert!(!alert_keys.contains(&"sync_prices_unhealthy"));
+    assert!(!alert_keys.contains(&"cleanup_unhealthy"));
+
+    // Acknowledge: idempotent, audited, and stops repeated notifications.
+    let ack_uri = "/v1/admin/monitoring/alerts/wallet_ledger_mismatch/acknowledge";
+    let (status, _, body) = send(
+        &monitor_app,
+        post_json_request(ack_uri, &json!({}), &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let acked: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(acked["alert"]["status"], "acknowledged");
+    assert_eq!(acked["alert"]["acknowledgedByLabel"], "Owner");
+    assert!(acked["alert"]["acknowledgedAt"].is_string());
+    let (status, _, _) = send(
+        &monitor_app,
+        post_json_request(ack_uri, &json!({}), &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = send(
+        &monitor_app,
+        get_request(
+            "/v1/admin/audit?action=admin.monitoring.alert_acknowledged&perPage=10",
+            &[("cookie", &cookie)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ack_audit: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(ack_audit["items"].as_array().unwrap().len(), 1);
+
+    sqlx::query(
+        "UPDATE monitoring_alert_state
+            SET last_notified_at = now() - interval '2 hours'
+          WHERE status IN ('open', 'acknowledged')",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let (status, _, body) = send(
+        &monitor_app,
+        post_json_request("/v1/admin/monitoring/evaluate", &json!({}), &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let after_cooldown: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(after_cooldown["alertsOpen"], 6);
+    assert_eq!(after_cooldown["notificationsSent"], 5);
+    assert_eq!(alert_mail_count(), 11);
+
+    // Resolve every condition and confirm alerts close without notifications.
+    sqlx::query(
+        "UPDATE stripe_events
+            SET status = 'processed', processed_at = now(), locked_until = NULL, updated_at = now()",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO model_sync_runs (upstream, started_at, finished_at, status, kind)
+         VALUES ('openai', now() - interval '1 minute', now(), 'ok', 'catalog')",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE active_logs SET occurred_at = now() - interval '2 hours' WHERE status = 502",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE credit_holds SET status = 'expired', settled_at = now() WHERE status = 'held' AND expires_at <= now()")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE wallets SET balance_micro_usd = 5000000 WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE admin_audit_log SET created_at = now() - interval '1 day'
+          WHERE action = 'admin.auth.login_failed'",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    let (status, _, body) = send(
+        &monitor_app,
+        post_json_request("/v1/admin/monitoring/evaluate", &json!({}), &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let resolved: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resolved["alertsOpen"], 0);
+    assert_eq!(resolved["notificationsSent"], 0);
+    assert_eq!(alert_mail_count(), 11);
+
+    let (status, _, body) = send(
+        &monitor_app,
+        get_request("/v1/admin/monitoring?range=24h", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let closed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(closed["alerts"]["items"].as_array().unwrap().len(), 0);
+    assert_eq!(closed["alerts"]["counts"]["critical"], 0);
+    assert_eq!(closed["alerts"]["counts"]["warning"], 0);
+    assert_eq!(
+        closed["alerts"]["recentResolved"].as_array().unwrap().len(),
+        6
+    );
+    assert!(closed["alerts"]["recentResolved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["ruleKey"] == "wallet_ledger_mismatch" && item["status"] == "resolved"));
+
+    // Reopening clears the previous acknowledgement and notifies again.
+    sqlx::query("UPDATE wallets SET balance_micro_usd = 4900000 WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let (status, _, body) = send(
+        &monitor_app,
+        post_json_request("/v1/admin/monitoring/evaluate", &json!({}), &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reopened: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reopened["alertsOpen"], 1);
+    assert_eq!(reopened["notificationsSent"], 1);
+    assert_eq!(alert_mail_count(), 12);
+    let (status, _, body) = send(
+        &monitor_app,
+        get_request("/v1/admin/monitoring?range=24h", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reopened_snapshot: Value = serde_json::from_slice(&body).unwrap();
+    let reopened_item = &reopened_snapshot["alerts"]["items"][0];
+    assert_eq!(reopened_item["ruleKey"], "wallet_ledger_mismatch");
+    assert_eq!(reopened_item["status"], "open");
+    assert!(reopened_item["acknowledgedAt"].is_null());
+    assert!(reopened_item["lastNotifiedAt"].is_string());
+}
+
+#[tokio::test]
+async fn monitoring_requires_admin_and_validates_input() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let creds = seed_admin(&env, "Owner").await;
+    let (cookie, csrf, _) = admin_login_success(&env, &creds).await;
+    let write_headers = admin_write_headers(&cookie, &csrf);
+    let user = bootstrap_user(&env, "monitor-access@example.com").await;
+
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/monitoring", &[("cookie", &user.cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(response_error_code(&body), "admin_session_invalid");
+
+    let (status, _, _) = send(
+        &env.app,
+        get_request(
+            "/v1/admin/monitoring",
+            &[("authorization", &bearer(&user.access_token))],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/monitoring?range=30d", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response_error_code(&body), "invalid_filter");
+
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/monitoring?range=7d", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let snapshot: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(snapshot["range"], "7d");
+    assert_eq!(snapshot["bucket"], "day");
+    assert_eq!(snapshot["traffic"]["series"].as_array().unwrap().len(), 7);
+    assert_eq!(snapshot["credits"]["series"].as_array().unwrap().len(), 7);
+    assert_eq!(snapshot["alerts"]["counts"]["open"], 0);
+    assert!(snapshot["alerts"]["evaluation"].is_null());
+
+    let no_csrf = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/admin/monitoring/evaluate")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("cookie", &cookie)
+        .header("origin", ADMIN_ORIGIN)
+        .header("sec-fetch-site", "same-site")
+        .body(Body::from("{}"))
+        .unwrap();
+    let (status, _, body) = send(&env.app, no_csrf).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "invalid_admin_csrf");
+
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/monitoring/alerts/unknown_rule/acknowledge",
+            &json!({}),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(response_error_code(&body), "alert_not_found");
+
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request("/v1/admin/monitoring/evaluate", &json!({}), &write_headers),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let evaluated: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(evaluated["ok"], true);
+    assert_eq!(evaluated["alertsOpen"], 0);
+    assert_eq!(evaluated["notificationsSent"], 0);
 }
 
 #[tokio::test]

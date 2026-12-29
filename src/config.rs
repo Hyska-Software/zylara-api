@@ -186,6 +186,14 @@ pub struct Config {
     pub active_log_retention_days: i64,
     /// Requisições por minuto (por IP) permitidas em `GET /healthz`; 0 desativa.
     pub health_rpm: u32,
+    /// Intervalo (segundos) do ciclo de avaliação de alertas de monitoramento.
+    pub monitoring_eval_interval_secs: i64,
+    /// Intervalo mínimo entre notificações repetidas de um alerta aberto.
+    pub monitoring_alert_cooldown_secs: i64,
+    /// Destinatários opcionais dos alertas; vazio desativa o canal de e-mail.
+    pub monitoring_alert_emails: Vec<String>,
+    /// Webhook opcional (JSON) dos alertas; `None` desativa o canal.
+    pub monitoring_alert_webhook_url: Option<String>,
     pub price_max_change_factor: f64,
     pub trusted_proxy_cidrs: Vec<IpNet>,
     pub crypto: Crypto,
@@ -278,6 +286,55 @@ fn parse_smtp_security(raw: &str) -> Result<SmtpSecurity> {
         "tls" | "ssl" => Ok(SmtpSecurity::Tls),
         other => bail!("SMTP_SECURITY inválido: `{other}` (use none, starttls ou tls)"),
     }
+}
+
+fn parse_monitoring_alert_emails(raw: Option<String>) -> Result<Vec<String>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut emails = Vec::new();
+    for part in raw.split(',') {
+        let email = part.trim();
+        if email.is_empty() {
+            continue;
+        }
+        let valid = email.len() <= 254
+            && !email
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+            && email.split_once('@').is_some_and(|(local, domain)| {
+                !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+            });
+        anyhow::ensure!(
+            valid,
+            "MONITORING_ALERT_EMAILS contém endereço inválido (use endereços separados por vírgula)"
+        );
+        let normalized = email.to_ascii_lowercase();
+        if !emails.contains(&normalized) {
+            emails.push(normalized);
+        }
+    }
+    anyhow::ensure!(
+        emails.len() <= 10,
+        "MONITORING_ALERT_EMAILS aceita no máximo 10 destinatários"
+    );
+    Ok(emails)
+}
+
+fn parse_monitoring_webhook_url(raw: Option<String>) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let url = url::Url::parse(&raw).context("MONITORING_ALERT_WEBHOOK_URL inválida")?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "MONITORING_ALERT_WEBHOOK_URL precisa usar http ou https"
+    );
+    anyhow::ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "MONITORING_ALERT_WEBHOOK_URL não pode conter credenciais embutidas"
+    );
+    Ok(Some(raw))
 }
 
 fn require_https(label: &str, raw: &str) -> Result<()> {
@@ -416,6 +473,12 @@ impl Config {
             "ACTIVE_LOG_RETENTION_DAYS inválido (use 1 a 3650 dias): {active_log_retention_days}"
         );
         let health_rpm = env_u32("HEALTH_RPM", 120);
+        let monitoring_eval_interval_secs = env_i64("MONITORING_EVAL_INTERVAL_SECS", 60);
+        let monitoring_alert_cooldown_secs = env_i64("MONITORING_ALERT_COOLDOWN_SECS", 1800);
+        let monitoring_alert_emails =
+            parse_monitoring_alert_emails(env_non_empty("MONITORING_ALERT_EMAILS"))?;
+        let monitoring_alert_webhook_url =
+            parse_monitoring_webhook_url(env_non_empty("MONITORING_ALERT_WEBHOOK_URL"))?;
 
         let active_key_id_env = env_non_empty("DATA_ENCRYPTION_ACTIVE_KEY_ID");
         if environment.is_production() && active_key_id_env.is_none() {
@@ -504,6 +567,10 @@ impl Config {
             inference_concurrency: env_u64("INFERENCE_CONCURRENCY", 64).max(1) as usize,
             active_log_retention_days,
             health_rpm,
+            monitoring_eval_interval_secs,
+            monitoring_alert_cooldown_secs,
+            monitoring_alert_emails,
+            monitoring_alert_webhook_url,
             price_max_change_factor,
             trusted_proxy_cidrs,
             crypto,
@@ -557,8 +624,44 @@ impl Config {
         Ok(())
     }
 
+    fn validate_monitoring(&self) -> Result<()> {
+        anyhow::ensure!(
+            (15..=3600).contains(&self.monitoring_eval_interval_secs),
+            "MONITORING_EVAL_INTERVAL_SECS inválido (use 15 a 3600 segundos)"
+        );
+        anyhow::ensure!(
+            (60..=86400).contains(&self.monitoring_alert_cooldown_secs),
+            "MONITORING_ALERT_COOLDOWN_SECS inválido (use 60 a 86400 segundos)"
+        );
+        anyhow::ensure!(
+            self.monitoring_alert_cooldown_secs >= self.monitoring_eval_interval_secs,
+            "MONITORING_ALERT_COOLDOWN_SECS precisa ser maior ou igual a MONITORING_EVAL_INTERVAL_SECS"
+        );
+        anyhow::ensure!(
+            self.monitoring_alert_emails.len() <= 10,
+            "MONITORING_ALERT_EMAILS aceita no máximo 10 destinatários"
+        );
+        if let Some(webhook) = &self.monitoring_alert_webhook_url {
+            let parsed =
+                url::Url::parse(webhook).context("MONITORING_ALERT_WEBHOOK_URL inválida")?;
+            anyhow::ensure!(
+                matches!(parsed.scheme(), "http" | "https"),
+                "MONITORING_ALERT_WEBHOOK_URL precisa usar http ou https"
+            );
+            anyhow::ensure!(
+                parsed.username().is_empty() && parsed.password().is_none(),
+                "MONITORING_ALERT_WEBHOOK_URL não pode conter credenciais embutidas"
+            );
+            if self.is_production() {
+                require_https("MONITORING_ALERT_WEBHOOK_URL", webhook)?;
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
         self.validate_admin()?;
+        self.validate_monitoring()?;
         if !self.is_production() {
             return Ok(());
         }
@@ -766,6 +869,10 @@ impl Config {
             inference_concurrency: 64,
             active_log_retention_days: 30,
             health_rpm: 120,
+            monitoring_eval_interval_secs: 60,
+            monitoring_alert_cooldown_secs: 1800,
+            monitoring_alert_emails: Vec::new(),
+            monitoring_alert_webhook_url: None,
             price_max_change_factor: 5.0,
             trusted_proxy_cidrs: Vec::new(),
             crypto: Crypto::for_tests(),
@@ -910,6 +1017,57 @@ api_key_env = "A"
         config.admin_reauth_secs = 300;
         config.admin_session_absolute_secs = 60;
         assert!(config.validate_admin().is_err());
+    }
+
+    #[test]
+    fn monitoring_defaults_validate_and_parsers_reject_invalid_values() {
+        let mut config = Config::for_tests(
+            "http://localhost:8080",
+            "postgres://test",
+            Vec::new(),
+            HashMap::new(),
+        );
+        assert_eq!(config.monitoring_eval_interval_secs, 60);
+        assert_eq!(config.monitoring_alert_cooldown_secs, 1800);
+        assert!(config.monitoring_alert_emails.is_empty());
+        assert!(config.monitoring_alert_webhook_url.is_none());
+        assert!(config.validate_monitoring().is_ok());
+
+        config.monitoring_alert_cooldown_secs = 30;
+        assert!(config.validate_monitoring().is_err());
+        config.monitoring_alert_cooldown_secs = 1800;
+        config.monitoring_eval_interval_secs = 3600;
+        assert!(config.validate_monitoring().is_err());
+        config.monitoring_eval_interval_secs = 60;
+
+        assert_eq!(
+            parse_monitoring_alert_emails(Some(
+                " Ops@Example.com, ops@example.com ,second@example.com".into()
+            ))
+            .unwrap(),
+            vec![
+                "ops@example.com".to_string(),
+                "second@example.com".to_string()
+            ]
+        );
+        assert!(parse_monitoring_alert_emails(Some("not-an-email".into())).is_err());
+        assert!(parse_monitoring_alert_emails(Some(
+            "a@b,c@d,e@f,g@h,i@j,k@l,m@n,o@p,q@r,s@t,u@v".into()
+        ))
+        .is_err());
+        assert_eq!(
+            parse_monitoring_webhook_url(Some("https://hooks.example.test/alert".into())).unwrap(),
+            Some("https://hooks.example.test/alert".to_string())
+        );
+        assert!(parse_monitoring_webhook_url(Some("ftp://hooks.example.test".into())).is_err());
+        assert!(
+            parse_monitoring_webhook_url(Some("https://user:pass@hooks.example.test".into()))
+                .is_err()
+        );
+
+        config.monitoring_alert_webhook_url = Some("http://hooks.example.test/alert".to_string());
+        config.environment = Environment::Production;
+        assert!(config.validate_monitoring().is_err());
     }
 
     #[test]

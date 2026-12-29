@@ -26,6 +26,7 @@ pub mod inference;
 pub mod logging;
 pub mod mailer;
 pub mod models;
+pub mod monitoring;
 pub mod rate_limit;
 pub mod state;
 pub mod usage;
