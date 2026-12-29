@@ -4932,6 +4932,90 @@ async fn monitoring_requires_admin_and_validates_input() {
     assert_eq!(evaluated["notificationsSent"], 0);
 }
 
+#[derive(Clone)]
+struct MonitoringWebhookCapture {
+    bodies: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn capture_monitoring_webhook(
+    AxumState(capture): AxumState<MonitoringWebhookCapture>,
+    body: Bytes,
+) -> StatusCode {
+    let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    capture.bodies.lock().unwrap().push(payload);
+    StatusCode::OK
+}
+
+#[tokio::test]
+async fn monitoring_webhook_notification_delivers_aggregate_payload() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let user = bootstrap_user(&env, "webhook-monitor@example.com").await;
+    sqlx::query(
+        "INSERT INTO wallets (user_id, balance_micro_usd) VALUES ($1, 123456)
+         ON CONFLICT (user_id) DO UPDATE SET balance_micro_usd = 123456",
+    )
+    .bind(user.user_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    let capture = MonitoringWebhookCapture {
+        bodies: Arc::new(Mutex::new(Vec::new())),
+    };
+    let webhook_app = Router::new()
+        .route("/hook", post(capture_monitoring_webhook))
+        .with_state(capture.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind webhook");
+    let addr = listener.local_addr().expect("webhook addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, webhook_app).await;
+    });
+
+    let mut config = (*env.state.config).clone();
+    config.monitoring_alert_emails = Vec::new();
+    config.monitoring_alert_webhook_url = Some(format!("http://{addr}/hook"));
+    let monitor_state = AppState::with_http(
+        env.pool.clone(),
+        config,
+        env.mailer.clone(),
+        env.state.http.clone(),
+    );
+    let report = zylara_api::monitoring::evaluate_once(&monitor_state)
+        .await
+        .expect("evaluate monitoring");
+    assert_eq!(report.alerts_open, 1);
+    assert_eq!(report.notifications_sent, 1);
+
+    let bodies = capture.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1);
+    let payload = &bodies[0];
+    assert_eq!(payload["event"], "zylara.monitoring.alert");
+    assert_eq!(payload["ruleKey"], "wallet_ledger_mismatch");
+    assert_eq!(payload["severity"], "critical");
+    assert_eq!(payload["status"], "open");
+    assert_eq!(payload["metadata"]["mismatches"], 1);
+    assert!(payload["firstDetectedAt"].is_string());
+    assert!(payload["lastDetectedAt"].is_string());
+    let serialized = serde_json::to_string(payload).unwrap();
+    assert!(!serialized.contains("webhook-monitor@example.com"));
+    assert!(!serialized.contains(&user.user_id.to_string()));
+
+    // Cooldown prevents an immediate duplicate webhook.
+    let second = zylara_api::monitoring::evaluate_once(&monitor_state)
+        .await
+        .expect("second monitoring evaluation");
+    assert_eq!(second.alerts_open, 1);
+    assert_eq!(second.notifications_sent, 0);
+    assert_eq!(capture.bodies.lock().unwrap().len(), 1);
+    server.abort();
+}
+
 #[tokio::test]
 async fn admin_model_and_provider_toggles_affect_gateway_and_ip_gate_returns_404() {
     let _guard = test_lock().lock().await;
