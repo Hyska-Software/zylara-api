@@ -74,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
     zylara_api::state::spawn_cleanup_loop(state.clone());
     spawn_sync_loop(state.clone());
     zylara_api::monitoring::spawn_monitoring_loop(state.clone());
+    zylara_api::host_metrics::spawn_host_metrics_loop(state.clone());
 
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await

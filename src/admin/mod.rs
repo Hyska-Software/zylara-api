@@ -13,6 +13,7 @@ pub mod keys;
 pub mod models;
 pub mod monitoring;
 pub mod overview;
+pub mod performance;
 pub mod session;
 pub mod totp;
 pub mod users;
@@ -39,6 +40,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/admin/auth/sessions/{id}", delete(auth::revoke_session))
         .route("/v1/admin/overview", get(overview::overview))
         .route("/v1/admin/monitoring", get(monitoring::snapshot))
+        .route("/v1/admin/performance", get(performance::snapshot))
         .route(
             "/v1/admin/monitoring/evaluate",
             post(monitoring::evaluate_now),

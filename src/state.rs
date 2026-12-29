@@ -153,7 +153,10 @@ pub fn spawn_cleanup_loop(state: AppState) {
                 state.config.active_log_retention_days,
             )
             .await;
-            let error = security.err().or_else(|| logs.err());
+            let host =
+                crate::host_metrics::cleanup(&state.pool, state.config.host_metrics_retention_days)
+                    .await;
+            let error = security.err().or_else(|| logs.err()).or_else(|| host.err());
             if let Some(ref error) = error {
                 tracing::warn!(error = %error, "falha na limpeza periódica");
             }

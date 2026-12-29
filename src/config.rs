@@ -194,6 +194,12 @@ pub struct Config {
     pub monitoring_alert_emails: Vec<String>,
     /// Webhook opcional (JSON) dos alertas; `None` desativa o canal.
     pub monitoring_alert_webhook_url: Option<String>,
+    /// URL interna do node_exporter (ex.: `http://node-exporter:9100/metrics`).
+    pub host_metrics_url: Option<String>,
+    /// Intervalo (segundos) entre coletas de métricas do host/VPS.
+    pub host_metrics_interval_secs: i64,
+    /// Retenção (dias) das amostras de métricas do host/VPS.
+    pub host_metrics_retention_days: i64,
     pub price_max_change_factor: f64,
     pub trusted_proxy_cidrs: Vec<IpNet>,
     pub crypto: Crypto,
@@ -333,6 +339,22 @@ fn parse_monitoring_webhook_url(raw: Option<String>) -> Result<Option<String>> {
     anyhow::ensure!(
         url.username().is_empty() && url.password().is_none(),
         "MONITORING_ALERT_WEBHOOK_URL não pode conter credenciais embutidas"
+    );
+    Ok(Some(raw))
+}
+
+fn parse_host_metrics_url(raw: Option<String>) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let url = url::Url::parse(&raw).context("HOST_METRICS_URL inválida")?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "HOST_METRICS_URL precisa usar http ou https"
+    );
+    anyhow::ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "HOST_METRICS_URL não pode conter credenciais embutidas"
     );
     Ok(Some(raw))
 }
@@ -479,6 +501,9 @@ impl Config {
             parse_monitoring_alert_emails(env_non_empty("MONITORING_ALERT_EMAILS"))?;
         let monitoring_alert_webhook_url =
             parse_monitoring_webhook_url(env_non_empty("MONITORING_ALERT_WEBHOOK_URL"))?;
+        let host_metrics_url = parse_host_metrics_url(env_non_empty("HOST_METRICS_URL"))?;
+        let host_metrics_interval_secs = env_i64("HOST_METRICS_INTERVAL_SECS", 30);
+        let host_metrics_retention_days = env_i64("HOST_METRICS_RETENTION_DAYS", 30);
 
         let active_key_id_env = env_non_empty("DATA_ENCRYPTION_ACTIVE_KEY_ID");
         if environment.is_production() && active_key_id_env.is_none() {
@@ -571,6 +596,9 @@ impl Config {
             monitoring_alert_cooldown_secs,
             monitoring_alert_emails,
             monitoring_alert_webhook_url,
+            host_metrics_url,
+            host_metrics_interval_secs,
+            host_metrics_retention_days,
             price_max_change_factor,
             trusted_proxy_cidrs,
             crypto,
@@ -655,6 +683,25 @@ impl Config {
             if self.is_production() {
                 require_https("MONITORING_ALERT_WEBHOOK_URL", webhook)?;
             }
+        }
+        anyhow::ensure!(
+            (10..=3600).contains(&self.host_metrics_interval_secs),
+            "HOST_METRICS_INTERVAL_SECS inválido (use 10 a 3600 segundos)"
+        );
+        anyhow::ensure!(
+            (1..=365).contains(&self.host_metrics_retention_days),
+            "HOST_METRICS_RETENTION_DAYS inválido (use 1 a 365 dias)"
+        );
+        if let Some(url) = &self.host_metrics_url {
+            let parsed = url::Url::parse(url).context("HOST_METRICS_URL inválida")?;
+            anyhow::ensure!(
+                matches!(parsed.scheme(), "http" | "https"),
+                "HOST_METRICS_URL precisa usar http ou https"
+            );
+            anyhow::ensure!(
+                parsed.username().is_empty() && parsed.password().is_none(),
+                "HOST_METRICS_URL não pode conter credenciais embutidas"
+            );
         }
         Ok(())
     }
@@ -873,6 +920,9 @@ impl Config {
             monitoring_alert_cooldown_secs: 1800,
             monitoring_alert_emails: Vec::new(),
             monitoring_alert_webhook_url: None,
+            host_metrics_url: None,
+            host_metrics_interval_secs: 30,
+            host_metrics_retention_days: 30,
             price_max_change_factor: 5.0,
             trusted_proxy_cidrs: Vec::new(),
             crypto: Crypto::for_tests(),
@@ -1068,6 +1118,30 @@ api_key_env = "A"
         config.monitoring_alert_webhook_url = Some("http://hooks.example.test/alert".to_string());
         config.environment = Environment::Production;
         assert!(config.validate_monitoring().is_err());
+
+        let mut host_config = Config::for_tests(
+            "http://localhost:8080",
+            "postgres://test",
+            Vec::new(),
+            HashMap::new(),
+        );
+        assert_eq!(host_config.host_metrics_interval_secs, 30);
+        assert_eq!(host_config.host_metrics_retention_days, 30);
+        assert!(host_config.host_metrics_url.is_none());
+        assert!(host_config.validate_monitoring().is_ok());
+        host_config.host_metrics_interval_secs = 5;
+        assert!(host_config.validate_monitoring().is_err());
+        host_config.host_metrics_interval_secs = 30;
+        host_config.host_metrics_retention_days = 0;
+        assert!(host_config.validate_monitoring().is_err());
+        assert_eq!(
+            parse_host_metrics_url(Some("http://node-exporter:9100/metrics".into())).unwrap(),
+            Some("http://node-exporter:9100/metrics".to_string())
+        );
+        assert!(parse_host_metrics_url(Some("ftp://node-exporter:9100".into())).is_err());
+        assert!(
+            parse_host_metrics_url(Some("http://user:pass@node-exporter:9100".into())).is_err()
+        );
     }
 
     #[test]

@@ -8,6 +8,9 @@ Stack do `docker-compose.prod.yml`:
   migrations aplicadas no boot, healthcheck em `/healthz`.
 - **db** (`postgres:17-alpine`): Postgres com TLS obrigatório (CA própria gerada por
   `make-pg-certs.sh`; o container da API valida `sslmode=verify-full` com essa CA).
+- **node-exporter** (`prom/node-exporter:v1.8.2`): métricas do host/VPS para `/admin/performance`;
+  fica apenas na rede interna `zylara` (sem portas publicadas) e monta `/proc`, `/sys` e `/`
+  em modo somente leitura. A API coleta via `HOST_METRICS_URL=http://172.30.0.5:9100/metrics`.
 
 ## Pré-requisitos (uma vez)
 

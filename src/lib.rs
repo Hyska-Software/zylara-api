@@ -22,6 +22,7 @@ pub mod credits;
 pub mod crypto;
 pub mod error;
 pub mod health;
+pub mod host_metrics;
 pub mod inference;
 pub mod logging;
 pub mod mailer;

@@ -55,7 +55,7 @@ async fn reset_database(pool: &PgPool) {
                   upstream_models, model_prices, model_sync_runs, oauth_login_states,
                   rate_limit_buckets, security_audit_log, active_logs,
                   admin_users, admin_sessions, admin_audit_log, upstream_admin_state,
-                  monitoring_alert_state, monitoring_evaluation
+                  monitoring_alert_state, monitoring_evaluation, monitoring_host_samples
                   RESTART IDENTITY CASCADE",
     )
     .execute(pool)
@@ -5014,6 +5014,355 @@ async fn monitoring_webhook_notification_delivers_aggregate_payload() {
     assert_eq!(second.notifications_sent, 0);
     assert_eq!(capture.bodies.lock().unwrap().len(), 1);
     server.abort();
+}
+
+#[derive(Clone)]
+struct HostMetricsFixture {
+    hits: Arc<Mutex<u64>>,
+}
+
+async fn serve_host_metrics(AxumState(fixture): AxumState<HostMetricsFixture>) -> String {
+    let hit = {
+        let mut guard = fixture.hits.lock().unwrap();
+        *guard += 1;
+        *guard
+    };
+    let hit = hit as f64;
+    let cpu_total = 100.0 + hit * 100.0;
+    let cpu_idle = 50.0 + hit * 20.0;
+    let disk_read = 1000.0 + hit * 5000.0;
+    let disk_written = 2000.0 + hit * 3000.0;
+    let net_rx = 1000.0 + hit * 10_000.0;
+    let net_tx = 1000.0 + hit * 20_000.0;
+    format!(
+        "node_cpu_seconds_total{{cpu=\"0\",mode=\"idle\"}} {idle0}\n\
+         node_cpu_seconds_total{{cpu=\"0\",mode=\"user\"}} {busy0}\n\
+         node_load1 0.8\n\
+         node_load5 0.6\n\
+         node_load15 0.4\n\
+         node_memory_MemTotal_bytes 8589934592\n\
+         node_memory_MemAvailable_bytes 6442450944\n\
+         node_memory_SwapTotal_bytes 0\n\
+         node_memory_SwapFree_bytes 0\n\
+         node_filesystem_size_bytes{{device=\"/dev/vda1\",fstype=\"ext4\",mountpoint=\"/\"}} 107374182400\n\
+         node_filesystem_avail_bytes{{device=\"/dev/vda1\",fstype=\"ext4\",mountpoint=\"/\"}} 64424509440\n\
+         node_disk_read_bytes_total{{device=\"vda\"}} {disk_read}\n\
+         node_disk_written_bytes_total{{device=\"vda\"}} {disk_written}\n\
+         node_network_receive_bytes_total{{device=\"eth0\"}} {net_rx}\n\
+         node_network_transmit_bytes_total{{device=\"eth0\"}} {net_tx}\n\
+         node_boot_time_seconds 1700000000\n",
+        idle0 = cpu_idle / 2.0,
+        busy0 = (cpu_total - cpu_idle) / 2.0,
+    )
+}
+
+#[tokio::test]
+async fn host_metrics_collector_scrapes_node_exporter_samples() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let fixture = HostMetricsFixture {
+        hits: Arc::new(Mutex::new(0)),
+    };
+    let metrics_app = Router::new()
+        .route("/metrics", get(serve_host_metrics))
+        .with_state(fixture.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind node exporter mock");
+    let addr = listener.local_addr().expect("node exporter mock addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, metrics_app).await;
+    });
+
+    let mut config = (*env.state.config).clone();
+    config.host_metrics_url = Some(format!("http://{addr}/metrics"));
+    let collector_state = AppState::with_http(
+        env.pool.clone(),
+        config,
+        env.mailer.clone(),
+        env.state.http.clone(),
+    );
+    assert!(zylara_api::host_metrics::collect_once(&collector_state)
+        .await
+        .expect("first scrape"));
+    let first: (Option<f64>, i32) = sqlx::query_as(
+        "SELECT cpu_percent, cores FROM monitoring_host_samples ORDER BY collected_at DESC LIMIT 1",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert!(first.0.is_none(), "first sample has no previous CPU delta");
+    assert_eq!(first.1, 1);
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(zylara_api::host_metrics::collect_once(&collector_state)
+        .await
+        .expect("second scrape"));
+    let second: (Option<f64>, Option<f64>, Option<f64>) = sqlx::query_as(
+        "SELECT cpu_percent, disk_read_bytes_per_sec, net_rx_bytes_per_sec
+           FROM monitoring_host_samples ORDER BY collected_at DESC LIMIT 1",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let cpu = second.0.expect("cpu percent");
+    assert!((cpu - 80.0).abs() < 1.0, "cpu={cpu}");
+    assert!(second.1.unwrap_or(0.0) > 0.0);
+    assert!(second.2.unwrap_or(0.0) > 0.0);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM monitoring_host_samples")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn performance_snapshot_reports_host_and_app_metrics() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let creds = seed_admin(&env, "Owner").await;
+    let (cookie, _csrf, _) = admin_login_success(&env, &creds).await;
+    let user = bootstrap_user(&env, "perf-user@example.com").await;
+
+    sqlx::query(
+        "INSERT INTO monitoring_host_samples
+            (collected_at, cpu_percent, cores, load1, load5, load15,
+             memory_total_bytes, memory_available_bytes, swap_total_bytes, swap_free_bytes,
+             disk_total_bytes, disk_available_bytes, disk_read_bytes_per_sec,
+             disk_write_bytes_per_sec, net_rx_bytes_per_sec, net_tx_bytes_per_sec,
+             boot_time_seconds)
+         VALUES
+            (now() - interval '30 seconds', 25.5, 4, 1.2, 0.9, 0.7,
+             8589934592, 6442450944, 1073741824, 1073741824, 107374182400,
+             64424509440, 1024, 2048, 4096, 8192, extract(epoch from now()) - 90000),
+            (now() - interval '20 minutes', 10.0, 4, 0.5, 0.5, 0.5,
+             8589934592, 6442450944, 1073741824, 1073741824, 107374182400,
+             64424509440, 512, 1024, 2048, 4096, extract(epoch from now()) - 90000)",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    for (status, latency, error_code) in [
+        (200_i64, 300_i64, None::<&str>),
+        (200, 500, None),
+        (200, 700, None),
+        (502, 1200, Some("upstream_unavailable")),
+    ] {
+        sqlx::query(
+            "INSERT INTO active_logs
+                (occurred_at, level, target, message, route, status, latency_ms, error_code)
+             VALUES (now() - interval '5 minutes', 'info', 'zylara_api::http',
+                     'http_request', '/v1/responses', $1, $2, $3)",
+        )
+        .bind(status)
+        .bind(latency)
+        .bind(error_code)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO active_logs
+            (occurred_at, level, target, message, route, status, latency_ms)
+         VALUES (now() - interval '5 minutes', 'info', 'zylara_api::http',
+                 'http_request', '/v1/models', 200, 50)",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    let usage_rows: [(
+        &str,
+        &str,
+        &str,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+    ); 3] = [
+        (
+            "gpt-perf",
+            "openai",
+            "completed",
+            100,
+            50,
+            100,
+            20,
+            300,
+            1000,
+            Some(200),
+            Some(200),
+        ),
+        (
+            "gpt-perf",
+            "openai",
+            "completed",
+            200,
+            100,
+            0,
+            0,
+            600,
+            2000,
+            Some(300),
+            Some(300),
+        ),
+        (
+            "claude-perf",
+            "anthropic",
+            "error",
+            0,
+            0,
+            0,
+            0,
+            0,
+            200,
+            None,
+            None,
+        ),
+    ];
+    for (index, row) in usage_rows.into_iter().enumerate() {
+        let (
+            model_id,
+            upstream,
+            status,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            cost_micro_usd,
+            latency_ms,
+            ttft_ms,
+            http_status,
+        ) = row;
+        sqlx::query(
+            "INSERT INTO usage_records
+                (id, request_id, user_id, upstream, model_id, protocol, status,
+                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                 cost_micro_usd, latency_ms, ttft_ms, http_status, created_at)
+             VALUES ($1, $2, $3, $4, $5, 'openai-responses', $6, $7, $8, $9, $10,
+                     $11, $12, $13, $14, now() - interval '5 minutes')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(format!("perf-req-{index}"))
+        .bind(user.user_id)
+        .bind(upstream)
+        .bind(model_id)
+        .bind(status)
+        .bind(input_tokens)
+        .bind(output_tokens)
+        .bind(cache_read_tokens)
+        .bind(cache_write_tokens)
+        .bind(cost_micro_usd)
+        .bind(latency_ms)
+        .bind(ttft_ms)
+        .bind(http_status)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    }
+
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/performance?range=1h", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let body_text = String::from_utf8_lossy(&body);
+    assert!(!body_text.contains("perf-user@example.com"));
+    let snapshot: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(snapshot["range"], "1h");
+    assert_eq!(snapshot["bucketSecs"], 60);
+    assert_eq!(snapshot["bucketCount"], 60);
+
+    let host = &snapshot["host"];
+    assert_eq!(host["configured"], false);
+    assert_eq!(host["latest"]["cores"], 4);
+    assert_eq!(host["latest"]["cpuPercent"], 25.5);
+    assert_eq!(host["latest"]["memoryUsedPercent"], 25.0);
+    assert_eq!(host["latest"]["diskUsedPercent"], 40.0);
+    assert_eq!(host["latest"]["stale"], false);
+    assert!(host["latest"]["uptimeSeconds"].as_i64().unwrap() > 80_000);
+    let host_series = host["series"].as_array().unwrap();
+    assert_eq!(host_series.len(), 60);
+    assert!(host_series.iter().any(|point| point["cpuPercent"] == 25.5));
+    assert!(host_series.iter().any(|point| point["cpuPercent"] == 10.0));
+
+    let app = &snapshot["app"];
+    assert_eq!(app["summary"]["requests"], 4);
+    assert_eq!(app["summary"]["successful"], 3);
+    assert_eq!(app["summary"]["failed"], 1);
+    assert_eq!(app["summary"]["serverErrors"], 1);
+    assert_eq!(app["summary"]["successRate"], 0.75);
+    assert_eq!(app["summary"]["avgLatencyMs"], 675.0);
+    assert!(app["summary"]["p95LatencyMs"].is_number());
+    assert_eq!(app["summary"]["ttftP95Ms"], 295.0);
+    assert_eq!(app["summary"]["inputTokens"], 300);
+    assert_eq!(app["summary"]["outputTokens"], 150);
+    assert_eq!(app["summary"]["cacheReadTokens"], 100);
+    assert_eq!(app["summary"]["cacheWriteTokens"], 20);
+    assert_eq!(app["summary"]["totalTokens"], 570);
+    assert_eq!(app["summary"]["cacheHitRate"], 0.25);
+    assert_eq!(app["summary"]["outputTokensPerSecond"], 50.0);
+    assert_eq!(app["summary"]["costMicros"], 900);
+    assert_eq!(app["summary"]["costPer1kTokensMicros"], 1578);
+    let app_series = app["series"].as_array().unwrap();
+    assert_eq!(app_series.len(), 60);
+    let series_requests: i64 = app_series
+        .iter()
+        .map(|point| point["requests"].as_i64().unwrap())
+        .sum();
+    assert_eq!(series_requests, 4);
+    let series_tokens: i64 = app_series
+        .iter()
+        .map(|point| point["outputTokens"].as_i64().unwrap())
+        .sum();
+    assert_eq!(series_tokens, 150);
+    let models = app["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0]["modelId"], "gpt-perf");
+    assert_eq!(models[0]["requests"], 2);
+    assert_eq!(models[0]["outputTokens"], 150);
+    assert_eq!(models[0]["costMicros"], 900);
+
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/performance?range=7d", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let weekly: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(weekly["host"]["series"].as_array().unwrap().len(), 168);
+    assert_eq!(weekly["app"]["series"].as_array().unwrap().len(), 168);
+
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/performance?range=30d", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response_error_code(&body), "invalid_filter");
+
+    let (status, _, _) = send(
+        &env.app,
+        get_request(
+            "/v1/admin/performance?range=1h",
+            &[("cookie", &user.cookie)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
