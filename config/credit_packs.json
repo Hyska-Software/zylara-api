@@ -72,6 +72,47 @@
       "credits": 120000,
       "interval": "month",
       "maxMembers": 10
+    },
+    {
+      "id": "annual-10",
+      "name": "8,000 ZylaraAI credits per month — annual billing",
+      "description": "Annual plan billed once a year. Grants 8,000 credits per month; credits do not expire.",
+      "amountCents": 10800,
+      "credits": 8000,
+      "interval": "year"
+    },
+    {
+      "id": "annual-25",
+      "name": "20,500 ZylaraAI credits per month — annual billing",
+      "description": "Annual plan billed once a year. Grants 20,500 credits per month; credits do not expire.",
+      "amountCents": 27000,
+      "credits": 20500,
+      "interval": "year"
+    },
+    {
+      "id": "annual-50",
+      "name": "41,500 ZylaraAI credits per month — annual billing",
+      "description": "Annual plan billed once a year. Grants 41,500 credits per month; credits do not expire.",
+      "amountCents": 54000,
+      "credits": 41500,
+      "interval": "year"
+    },
+    {
+      "id": "annual-100",
+      "name": "83,000 ZylaraAI credits per month — annual billing",
+      "description": "Annual plan billed once a year. Grants 83,000 credits per month; credits do not expire.",
+      "amountCents": 108000,
+      "credits": 83000,
+      "interval": "year"
+    },
+    {
+      "id": "business-annual-149",
+      "name": "Business — 120,000 ZylaraAI credits per month — annual billing",
+      "description": "Annual Business plan billed once a year. Shared credit pool for teams of up to 10 people, with model controls and per-member monthly limits; grants 120,000 credits per month.",
+      "amountCents": 160800,
+      "credits": 120000,
+      "interval": "year",
+      "maxMembers": 10
     }
   ]
 }

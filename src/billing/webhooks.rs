@@ -520,7 +520,10 @@ async fn handle_invoice_paid(state: &AppState, object: &Value) -> anyhow::Result
     let existing = match local_subscription_id {
         Some(id) => {
             sqlx::query(
-                "SELECT id, user_id, plan_id FROM subscriptions WHERE id = $1 FOR UPDATE",
+                "SELECT id, user_id, plan_id, current_period_start, current_period_end
+                   FROM subscriptions
+                  WHERE id = $1
+                  FOR UPDATE",
             )
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -529,8 +532,10 @@ async fn handle_invoice_paid(state: &AppState, object: &Value) -> anyhow::Result
         None => match &subscription_hash {
             Some(hash) => {
                 sqlx::query(
-                    "SELECT id, user_id, plan_id FROM subscriptions
-                      WHERE stripe_subscription_hash = $1 FOR UPDATE",
+                    "SELECT id, user_id, plan_id, current_period_start, current_period_end
+                       FROM subscriptions
+                      WHERE stripe_subscription_hash = $1
+                      FOR UPDATE",
                 )
                 .bind(hash)
                 .fetch_optional(&mut *tx)
@@ -540,11 +545,19 @@ async fn handle_invoice_paid(state: &AppState, object: &Value) -> anyhow::Result
         },
     };
 
-    let (subscription_id, user_id, plan_id) = match existing {
+    let (
+        subscription_id,
+        user_id,
+        plan_id,
+        previous_period_start,
+        previous_period_end,
+    ) = match existing {
         Some(row) => (
             row.get::<Uuid, _>("id"),
             row.get::<Uuid, _>("user_id"),
             row.get::<String, _>("plan_id"),
+            row.get::<Option<DateTime<Utc>>, _>("current_period_start"),
+            row.get::<Option<DateTime<Utc>>, _>("current_period_end"),
         ),
         None => {
             let (Some(local_id), Some(user_id), Some(plan_id)) = (
@@ -604,7 +617,7 @@ async fn handle_invoice_paid(state: &AppState, object: &Value) -> anyhow::Result
             .bind(&subscription_hash)
             .execute(&mut *tx)
             .await?;
-            (local_id, user_id, plan_id)
+            (local_id, user_id, plan_id, None, None)
         }
     };
 
@@ -716,8 +729,10 @@ async fn handle_invoice_paid(state: &AppState, object: &Value) -> anyhow::Result
     .fetch_optional(&mut *tx)
     .await?;
 
+    let period_start = subscription_period_bounds(object)
+        .0
+        .or_else(|| plan.is_yearly().then(Utc::now));
     let period_end = invoice_period_end(object);
-    let period_start = subscription_period_bounds(object).0;
     if inserted.is_none() {
         sqlx::query(
             "UPDATE subscriptions
@@ -737,6 +752,27 @@ async fn handle_invoice_paid(state: &AppState, object: &Value) -> anyhow::Result
         return Ok("already_credited".into());
     }
 
+    // A yearly renewal invoice starts a new annual period. Before resetting the
+    // period, settle any monthly quota that was still due in the previous one.
+    if plan.is_yearly() {
+        if let Some(previous_start) = previous_period_start {
+            let same_period = period_start == Some(previous_start);
+            if !same_period {
+                crate::billing::annual::grant_annual_due_months_tx(
+                    &mut tx,
+                    user_id,
+                    subscription_id,
+                    &plan_id,
+                    plan.credits,
+                    previous_start,
+                    previous_period_end,
+                    Utc::now(),
+                )
+                .await?;
+            }
+        }
+    }
+
     let credited_id = inserted.map(|(id,)| id).unwrap_or(purchase_id);
     let result = apply_ledger_movement_tx(
         &mut tx,
@@ -754,19 +790,32 @@ async fn handle_invoice_paid(state: &AppState, object: &Value) -> anyhow::Result
         }),
     )
     .await?;
+    // The paid invoice already granted the first monthly quota of the period.
+    // Yearly plans schedule the remaining monthly quotas from the period start.
+    let next_credit_at = if plan.is_yearly() {
+        period_start
+            .as_ref()
+            .and_then(|start| crate::billing::annual::add_months_utc(start.clone(), 1))
+    } else {
+        None
+    };
     sqlx::query(
         "UPDATE subscriptions
             SET plan_id = $2,
                 status = 'active',
-                stripe_subscription_hash = COALESCE($3, stripe_subscription_hash),
-                current_period_start = COALESCE($4, current_period_start),
-                current_period_end = COALESCE($5, current_period_end),
+                billing_interval = $3,
+                next_credit_at = $4,
+                stripe_subscription_hash = COALESCE($5, stripe_subscription_hash),
+                current_period_start = COALESCE($6, current_period_start),
+                current_period_end = COALESCE($7, current_period_end),
                 canceled_at = NULL,
                 updated_at = now()
           WHERE id = $1",
     )
     .bind(subscription_id)
     .bind(&plan_id)
+    .bind(&plan.interval)
+    .bind(next_credit_at)
     .bind(&subscription_hash)
     .bind(period_start)
     .bind(period_end)
@@ -915,14 +964,14 @@ async fn sync_subscription_state(state: &AppState, object: &Value) -> anyhow::Re
     let (Some(user_id), Some(plan_id)) = (user_id, plan_id) else {
         return Ok(false);
     };
-    if state.config.plan(plan_id).is_none() {
+    let Some(plan) = state.config.plan(plan_id) else {
         return Ok(false);
-    }
+    };
     let inserted = sqlx::query(
         "INSERT INTO subscriptions
-            (id, user_id, plan_id, status, stripe_subscription_hash,
+            (id, user_id, plan_id, status, billing_interval, stripe_subscription_hash,
              current_period_start, current_period_end, cancel_at_period_end, canceled_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
                  CASE WHEN $4 = 'canceled' THEN now() ELSE NULL END)
          ON CONFLICT (id) DO NOTHING",
     )
@@ -930,6 +979,7 @@ async fn sync_subscription_state(state: &AppState, object: &Value) -> anyhow::Re
     .bind(user_id)
     .bind(plan_id)
     .bind(status)
+    .bind(&plan.interval)
     .bind(&hash)
     .bind(start)
     .bind(end)

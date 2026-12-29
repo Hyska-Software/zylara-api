@@ -37,10 +37,11 @@ impl std::fmt::Debug for StripeClient {
 pub enum CheckoutKind {
     /// One-time credit pack (`mode=payment`).
     Pack { pack_id: String, purchase_id: String },
-    /// Monthly credit plan (`mode=subscription`, interval month).
+    /// Recurring credit plan (`mode=subscription`, interval `month` or `year`).
     Subscription {
         plan_id: String,
         subscription_id: String,
+        interval: String,
     },
 }
 
@@ -186,6 +187,7 @@ impl StripeClient {
             CheckoutKind::Subscription {
                 plan_id,
                 subscription_id,
+                ..
             } => (
                 "subscription",
                 vec![
@@ -221,10 +223,10 @@ impl StripeClient {
                 if automatic_tax { "true" } else { "false" }.into(),
             ),
         ];
-        if matches!(params.kind, CheckoutKind::Subscription { .. }) {
+        if let CheckoutKind::Subscription { interval, .. } = &params.kind {
             form.push((
                 "line_items[0][price_data][recurring][interval]".into(),
-                "month".into(),
+                interval.clone(),
             ));
         }
         for (key, value) in metadata {

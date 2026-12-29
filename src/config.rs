@@ -81,13 +81,22 @@ pub struct CreditPlan {
     #[serde(default)]
     pub description: String,
     pub amount_cents: i64,
-    /// Whole credits granted by each paid monthly invoice.
+    /// Whole credits granted per monthly quota. Monthly plans grant it on each
+    /// paid monthly invoice; yearly plans grant the first quota on the paid
+    /// annual invoice and the remaining eleven quotas monthly while active.
     pub credits: i64,
     #[serde(default = "default_credit_plan_interval")]
     pub interval: String,
     /// Total seats (owner included) for business plans; `None` is an individual plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_members: Option<i64>,
+}
+
+impl CreditPlan {
+    /// Yearly plans are billed once a year but keep the same monthly credit quota.
+    pub fn is_yearly(&self) -> bool {
+        self.interval == "year"
+    }
 }
 
 fn default_credit_plan_interval() -> String {
@@ -1079,7 +1088,7 @@ pub fn load_credit_packs(path: Option<&Path>) -> Result<CreditPacksFile> {
             plan.id
         );
         anyhow::ensure!(
-            plan.interval == "month",
+            matches!(plan.interval.as_str(), "month" | "year"),
             "intervalo de plano não suportado: {}",
             plan.id
         );
@@ -1109,7 +1118,7 @@ mod tests {
         assert_eq!(catalog.packs[1].credits, 20_500);
         assert_eq!(catalog.packs[2].credits, 41_500);
         assert_eq!(catalog.packs[3].credits, 83_000);
-        assert_eq!(catalog.plans.len(), 5);
+        assert_eq!(catalog.plans.len(), 10);
         assert_eq!(catalog.plans[0].id, "monthly-10");
         assert_eq!(catalog.plans[0].credits, 8_000);
         assert_eq!(catalog.plans[0].interval, "month");
@@ -1122,6 +1131,49 @@ mod tests {
         assert_eq!(business.amount_cents, 14_900);
         assert_eq!(business.credits, 120_000);
         assert_eq!(business.max_members, Some(10));
+        assert!(!business.is_yearly());
+
+        for (monthly_id, annual_id, monthly_cents, annual_cents, credits) in [
+            ("monthly-10", "annual-10", 1_000, 10_800, 8_000),
+            ("monthly-25", "annual-25", 2_500, 27_000, 20_500),
+            ("monthly-50", "annual-50", 5_000, 54_000, 41_500),
+            ("monthly-100", "annual-100", 10_000, 108_000, 83_000),
+            (
+                "business-149",
+                "business-annual-149",
+                14_900,
+                160_800,
+                120_000,
+            ),
+        ] {
+            let monthly = catalog
+                .plans
+                .iter()
+                .find(|plan| plan.id == monthly_id)
+                .expect("monthly plan");
+            let annual = catalog
+                .plans
+                .iter()
+                .find(|plan| plan.id == annual_id)
+                .expect("annual plan");
+            assert_eq!(monthly.amount_cents, monthly_cents);
+            assert_eq!(monthly.credits, credits);
+            assert_eq!(monthly.interval, "month");
+            assert_eq!(annual.amount_cents, annual_cents);
+            assert_eq!(annual.credits, credits);
+            assert_eq!(annual.interval, "year");
+            assert!(annual.is_yearly());
+            assert_eq!(annual.max_members, monthly.max_members);
+            assert!(
+                annual_cents <= monthly_cents * 12 * 9 / 10,
+                "{annual_id} deve ter pelo menos 10% de desconto"
+            );
+            assert!(
+                annual_cents >= monthly_cents * 12 * 85 / 100,
+                "{annual_id} deve manter o desconto pequeno (até 15%)"
+            );
+            assert_eq!(annual_cents % 12, 0);
+        }
     }
 
     #[test]

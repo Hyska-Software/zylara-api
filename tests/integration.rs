@@ -1033,10 +1033,29 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
     assert_eq!(catalog["packs"][1]["credits"], 20_500);
     assert_eq!(catalog["packs"][2]["credits"], 41_500);
     assert_eq!(catalog["packs"][3]["credits"], 83_000);
-    assert_eq!(catalog["plans"].as_array().unwrap().len(), 5);
+    assert_eq!(catalog["plans"].as_array().unwrap().len(), 10);
     assert_eq!(catalog["plans"][0]["id"], "monthly-10");
     assert_eq!(catalog["plans"][0]["credits"], 8_000);
     assert_eq!(catalog["plans"][0]["interval"], "month");
+    let annual_25 = catalog["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plan| plan["id"] == "annual-25")
+        .expect("annual-25 plan");
+    assert_eq!(annual_25["amountCents"], 27_000);
+    assert_eq!(annual_25["credits"], 20_500);
+    assert_eq!(annual_25["interval"], "year");
+    let business_annual = catalog["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plan| plan["id"] == "business-annual-149")
+        .expect("business-annual-149 plan");
+    assert_eq!(business_annual["amountCents"], 160_800);
+    assert_eq!(business_annual["credits"], 120_000);
+    assert_eq!(business_annual["interval"], "year");
+    assert_eq!(business_annual["maxMembers"], 10);
     let (status, legacy_packs) =
         path_parameter_get(&env.app, "/v1/billing/packs", &session.access_token).await;
     assert_eq!(status, StatusCode::OK);
@@ -1524,6 +1543,306 @@ async fn stripe_subscription_invoice_grants_once_and_tracks_status() {
     assert_eq!(
         kinds,
         vec!["refund", "subscription_grant", "subscription_grant"]
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn annual_invoice_event(
+    event_id: &str,
+    invoice_id: &str,
+    reason: &str,
+    stripe_subscription: &str,
+    local_subscription_id: &str,
+    user_id: Uuid,
+    plan_id: &str,
+    subtotal: i64,
+    period_start: i64,
+    period_end: i64,
+) -> Value {
+    json!({
+        "id": event_id,
+        "type": "invoice.paid",
+        "data": { "object": {
+            "id": invoice_id,
+            "subscription": stripe_subscription,
+            "parent": { "subscription_details": {
+                "subscription": stripe_subscription,
+                "metadata": {
+                    "subscription_id": local_subscription_id,
+                    "user_id": user_id.to_string(),
+                    "plan_id": plan_id
+                }
+            }},
+            "billing_reason": reason,
+            "status": "paid",
+            "currency": "usd",
+            "subtotal": subtotal,
+            "amount_paid": subtotal,
+            "payment_intent": format!("pi_{invoice_id}"),
+            "period_start": period_start,
+            "period_end": period_end,
+            "lines": { "data": [{
+                "period": { "start": period_start, "end": period_end }
+            }]}
+        }}
+    })
+}
+
+#[tokio::test]
+async fn annual_plan_checkout_grants_monthly_quota_and_scheduler_catches_up() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let session = bootstrap_user(&env, "annual@example.com").await;
+    let auth = bearer(&session.access_token);
+
+    // Yearly checkout is a 12-month subscription priced with the annual discount.
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/billing/checkout-sessions",
+            &json!({ "planId": "annual-25" }),
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let checkout: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(checkout["mode"], "subscription");
+    assert_eq!(checkout["planId"], "annual-25");
+    assert_eq!(checkout["amountCents"], 27_000);
+    assert_eq!(checkout["credits"], 20_500);
+    assert_eq!(checkout["interval"], "year");
+    let stripe_form = env
+        .mock
+        .stripe_last_checkout
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("stripe annual checkout form");
+    assert_eq!(stripe_form.get("mode").map(String::as_str), Some("subscription"));
+    assert_eq!(
+        stripe_form
+            .get("line_items[0][price_data][recurring][interval]")
+            .map(String::as_str),
+        Some("year")
+    );
+    assert_eq!(
+        stripe_form
+            .get("line_items[0][price_data][unit_amount]")
+            .map(String::as_str),
+        Some("27000")
+    );
+    let local_subscription_id = stripe_form
+        .get("subscription_data[metadata][subscription_id]")
+        .cloned()
+        .expect("local subscription id in annual metadata");
+
+    // The first paid annual invoice grants only month 0 (20,500 credits) and
+    // schedules the remaining 11 monthly quotas.
+    let now = Utc::now();
+    let period_start = now.timestamp();
+    let period_end = (now + chrono::Duration::days(365)).timestamp();
+    let first_invoice = annual_invoice_event(
+        "evt_annual_1",
+        "in_annual_1",
+        "subscription_create",
+        "sub_annual_1",
+        &local_subscription_id,
+        session.user_id,
+        "annual-25",
+        27_000,
+        period_start,
+        period_end,
+    );
+    let (status, _, body) = send(&env.app, signed_webhook_request(&first_invoice)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["outcome"],
+        "subscription_credited"
+    );
+    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 20_500_000_000_i64);
+    assert_eq!(overview["subscription"]["planId"], "annual-25");
+    assert_eq!(overview["subscription"]["status"], "active");
+    let billing_interval: String = sqlx::query_scalar(
+        "SELECT billing_interval FROM subscriptions WHERE plan_id = 'annual-25'",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(billing_interval, "year");
+    let next_credit_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT next_credit_at FROM subscriptions WHERE plan_id = 'annual-25'")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(next_credit_at.is_some());
+
+    // Nothing is due before the first monthly anniversary.
+    let report = zylara_api::billing::annual::grant_due_annual_credits(&env.state)
+        .await
+        .unwrap();
+    assert_eq!(report.grants, 0);
+
+    // Simulate two monthly anniversaries passing in the current annual period.
+    sqlx::query(
+        "UPDATE subscriptions
+            SET current_period_start = now() - interval '2 months 2 days',
+                current_period_end = now() + interval '10 months',
+                next_credit_at = now() - interval '1 second'
+          WHERE plan_id = 'annual-25'",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let report = zylara_api::billing::annual::grant_due_annual_credits(&env.state)
+        .await
+        .unwrap();
+    assert_eq!(report.subscriptions, 1);
+    assert_eq!(report.grants, 2);
+    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 61_500_000_000_i64);
+
+    // Re-running the scheduler is idempotent and advances next_credit_at.
+    let report = zylara_api::billing::annual::grant_due_annual_credits(&env.state)
+        .await
+        .unwrap();
+    assert_eq!(report.grants, 0);
+    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 61_500_000_000_i64);
+    let next_credit_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT next_credit_at FROM subscriptions WHERE plan_id = 'annual-25'")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(next_credit_at.expect("next monthly quota") > Utc::now());
+
+    let (_, ledger) = path_parameter_get(&env.app, "/v1/account/credits/ledger", &session.access_token).await;
+    let grants = ledger["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] == "subscription_grant")
+        .count();
+    assert_eq!(grants, 3);
+}
+
+#[tokio::test]
+async fn annual_plan_renewal_catches_up_previous_period_before_new_schedule() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let session = bootstrap_user(&env, "annual-renewal@example.com").await;
+    let auth = bearer(&session.access_token);
+
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/billing/checkout-sessions",
+            &json!({ "planId": "annual-10" }),
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let stripe_form = env
+        .mock
+        .stripe_last_checkout
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("stripe annual checkout form");
+    let local_subscription_id = stripe_form
+        .get("subscription_data[metadata][subscription_id]")
+        .cloned()
+        .expect("local subscription id in annual metadata");
+
+    let now = Utc::now();
+    let first_invoice = annual_invoice_event(
+        "evt_annual_renew_1",
+        "in_annual_renew_1",
+        "subscription_create",
+        "sub_annual_10",
+        &local_subscription_id,
+        session.user_id,
+        "annual-10",
+        10_800,
+        now.timestamp(),
+        (now + chrono::Duration::days(365)).timestamp(),
+    );
+    let (status, _, body) = send(&env.app, signed_webhook_request(&first_invoice)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 8_000_000_000_i64);
+
+    // Simulate a full year passing without the monthly scheduler running: the
+    // old period is now over and its 11 scheduled quotas are still unpaid.
+    sqlx::query(
+        "UPDATE subscriptions
+            SET current_period_start = now() - interval '12 months',
+                current_period_end = now() - interval '1 day',
+                next_credit_at = now() - interval '11 months'
+          WHERE plan_id = 'annual-10'",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    // The renewal invoice settles the previous period's 11 pending quotas and
+    // grants month 0 of the new period: 12 quotas in total for this event.
+    let renewal_now = Utc::now();
+    let renewal = annual_invoice_event(
+        "evt_annual_renew_2",
+        "in_annual_renew_2",
+        "subscription_cycle",
+        "sub_annual_10",
+        &local_subscription_id,
+        session.user_id,
+        "annual-10",
+        10_800,
+        renewal_now.timestamp(),
+        (renewal_now + chrono::Duration::days(365)).timestamp(),
+    );
+    let (status, _, body) = send(&env.app, signed_webhook_request(&renewal)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["outcome"],
+        "subscription_credited"
+    );
+    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert_eq!(
+        overview["credits"]["balanceMicroCredits"],
+        104_000_000_000_i64
+    );
+
+    // Replaying the renewal through a new event id is idempotent by invoice.
+    let retry = annual_invoice_event(
+        "evt_annual_renew_2_retry",
+        "in_annual_renew_2",
+        "subscription_cycle",
+        "sub_annual_10",
+        &local_subscription_id,
+        session.user_id,
+        "annual-10",
+        10_800,
+        renewal_now.timestamp(),
+        (renewal_now + chrono::Duration::days(365)).timestamp(),
+    );
+    let (status, _, body) = send(&env.app, signed_webhook_request(&retry)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["outcome"],
+        "already_credited"
+    );
+    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert_eq!(
+        overview["credits"]["balanceMicroCredits"],
+        104_000_000_000_i64
     );
 }
 

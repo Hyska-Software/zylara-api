@@ -288,8 +288,9 @@ pub async fn create_checkout_session(
     }))
 }
 
-/// Monthly credit plan checkout (`mode=subscription`). Credits are granted by
-/// the `invoice.paid` webhook; the browser return never credits anything.
+/// Recurring credit plan checkout (`mode=subscription`, monthly or yearly).
+/// Credits are granted by the `invoice.paid` webhook and, for yearly plans, by
+/// the monthly quota scheduler; the browser return never credits anything.
 pub async fn create_subscription_checkout(
     state: &AppState,
     auth: &AccountAuth,
@@ -337,6 +338,7 @@ pub async fn create_subscription_checkout(
         kind: CheckoutKind::Subscription {
             plan_id: plan.id.clone(),
             subscription_id: subscription_id.to_string(),
+            interval: plan.interval.clone(),
         },
     };
     let session = stripe
@@ -356,12 +358,13 @@ pub async fn create_subscription_checkout(
     let session_hash = state.config.crypto.stripe_session_hash(&session.id);
     sqlx::query(
         "INSERT INTO subscriptions
-            (id, user_id, plan_id, status, stripe_checkout_session_hash)
-         VALUES ($1, $2, $3, 'pending', $4)",
+            (id, user_id, plan_id, status, billing_interval, stripe_checkout_session_hash)
+         VALUES ($1, $2, $3, 'pending', $4, $5)",
     )
     .bind(subscription_id)
     .bind(auth.user_id)
     .bind(&plan.id)
+    .bind(&plan.interval)
     .bind(&session_hash)
     .execute(&state.pool)
     .await
@@ -372,7 +375,12 @@ pub async fn create_subscription_checkout(
         "billing.subscription_checkout_created",
         None,
         None,
-        json!({ "planId": plan.id, "subscriptionId": subscription_id, "credits": plan.credits }),
+        json!({
+            "planId": plan.id,
+            "subscriptionId": subscription_id,
+            "credits": plan.credits,
+            "interval": plan.interval,
+        }),
     )
     .await;
 
@@ -383,6 +391,7 @@ pub async fn create_subscription_checkout(
         "planId": plan.id,
         "amountCents": plan.amount_cents,
         "credits": plan.credits,
+        "interval": plan.interval,
         "currency": state.config.credit_currency,
     }))
 }

@@ -40,6 +40,7 @@ fn start_leader_jobs(state: &AppState) -> Vec<tokio::task::JoinHandle<()>> {
         crate::models::sync::spawn_sync_loop(state.clone()),
         crate::monitoring::spawn_monitoring_loop(state.clone()),
         crate::host_metrics::spawn_host_metrics_loop(state.clone()),
+        crate::billing::annual::spawn_annual_credit_loop(state.clone()),
     ]
 }
 
