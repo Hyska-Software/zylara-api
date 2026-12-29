@@ -1112,6 +1112,9 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
         .map(|item| item["kind"].as_str().unwrap())
         .collect();
     assert_eq!(kinds, vec!["refund", "purchase"]);
+    assert!(ledger["items"][0]["amountMicros"].is_i64());
+    assert!(ledger["items"][0]["balanceAfterMicros"].is_i64());
+    assert!(ledger["items"][0].get("amountMicroUsd").is_none());
 
     // Invalid signature is rejected.
     let payload = serde_json::to_vec(&paid_event).unwrap();
@@ -3846,6 +3849,12 @@ async fn admin_manages_users_credits_quota_and_audit() {
     let ledger: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(ledger["items"].as_array().unwrap().len(), 2);
     assert_eq!(ledger["items"][0]["kind"], "admin_adjustment");
+    assert_eq!(ledger["items"][0]["amountMicros"], debited["amountMicros"]);
+    assert_eq!(
+        ledger["items"][0]["balanceAfterMicros"],
+        debited["balanceAfterMicros"]
+    );
+    assert!(ledger["items"][0].get("amountMicroUsd").is_none());
 
     // Quota override.
     let quota_body = json!({

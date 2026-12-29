@@ -13,7 +13,9 @@ use uuid::Uuid;
 pub struct LedgerEntry {
     pub id: i64,
     pub kind: String,
+    #[serde(rename = "amountMicros")]
     pub amount_micro_usd: i64,
+    #[serde(rename = "balanceAfterMicros")]
     pub balance_after_micro_usd: i64,
     pub reference_type: Option<String>,
     pub reference_id: Option<String>,
@@ -290,4 +292,28 @@ pub async fn list_ledger(
         });
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ledger_entry_serializes_documented_amount_fields() {
+        let entry = LedgerEntry {
+            id: 7,
+            kind: "usage".to_string(),
+            amount_micro_usd: -250_000,
+            balance_after_micro_usd: 9_750_000,
+            reference_type: Some("usage".to_string()),
+            reference_id: Some("req-1".to_string()),
+            metadata: serde_json::json!({ "model": "test" }),
+            created_at: Utc::now(),
+        };
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(value["amountMicros"], -250_000);
+        assert_eq!(value["balanceAfterMicros"], 9_750_000);
+        assert!(value.get("amountMicroUsd").is_none());
+        assert!(value.get("balanceAfterMicroUsd").is_none());
+    }
 }
