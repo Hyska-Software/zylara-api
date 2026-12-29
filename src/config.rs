@@ -127,6 +127,8 @@ pub struct Config {
     pub environment: Environment,
     pub bind_addr: String,
     pub database_url: String,
+    /// Maximum connections used by the main Postgres pool (`connect_db_with_max`).
+    pub db_pool_max_connections: u32,
     pub public_api_url: String,
     pub public_web_url: String,
     pub smtp_host: String,
@@ -538,6 +540,7 @@ impl Config {
                 "DATABASE_URL",
                 "postgres://zylara:zylara_dev@localhost:5432/zylara",
             ),
+            db_pool_max_connections: env_u32("DB_POOL_MAX_CONNECTIONS", 32),
             public_api_url,
             public_web_url,
             smtp_host: env_or("SMTP_HOST", "localhost"),
@@ -709,6 +712,10 @@ impl Config {
     fn validate(&self) -> Result<()> {
         self.validate_admin()?;
         self.validate_monitoring()?;
+        anyhow::ensure!(
+            (5..=80).contains(&self.db_pool_max_connections),
+            "DB_POOL_MAX_CONNECTIONS inválido (use 5 a 80 conexões)"
+        );
         if !self.is_production() {
             return Ok(());
         }
@@ -869,6 +876,7 @@ impl Config {
             environment: Environment::Development,
             bind_addr: "127.0.0.1:0".into(),
             database_url: database_url.to_string(),
+            db_pool_max_connections: 32,
             public_api_url: public_api_url.clone(),
             public_web_url: public_web_url.clone(),
             smtp_host: "localhost".into(),
@@ -1134,6 +1142,19 @@ api_key_env = "A"
         host_config.host_metrics_interval_secs = 10;
         host_config.host_metrics_retention_days = 0;
         assert!(host_config.validate_monitoring().is_err());
+
+        let mut pool_config = Config::for_tests(
+            "http://localhost:8080",
+            "postgres://test",
+            Vec::new(),
+            HashMap::new(),
+        );
+        assert_eq!(pool_config.db_pool_max_connections, 32);
+        assert!(pool_config.validate().is_ok());
+        pool_config.db_pool_max_connections = 4;
+        assert!(pool_config.validate().is_err());
+        pool_config.db_pool_max_connections = 81;
+        assert!(pool_config.validate().is_err());
         assert_eq!(
             parse_host_metrics_url(Some("http://node-exporter:9100/metrics".into())).unwrap(),
             Some("http://node-exporter:9100/metrics".to_string())

@@ -58,6 +58,9 @@ services:
       # node_exporter interno (rede zylara, sem porta publicada) para métricas do VPS.
       HOST_METRICS_URL: http://172.30.0.5:9100/metrics
       HOST_METRICS_INTERVAL_SECS: "10"
+      # Capacidade de inferência e pool do Postgres (ver docs/API.md §5).
+      INFERENCE_CONCURRENCY: "128"
+      DB_POOL_MAX_CONNECTIONS: "32"
     volumes:
       - ./deploy/production/certs/ca.crt:/app/certs/db-ca.crt:ro
     expose:

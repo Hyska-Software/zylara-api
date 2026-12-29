@@ -178,10 +178,11 @@ pub async fn sync_catalog(
     http: &reqwest::Client,
     config: &Config,
 ) -> Vec<SyncReport> {
-    let has_keyed_upstream = config
-        .upstreams
-        .iter()
-        .any(|upstream| upstream.enabled && config.upstream_key(&upstream.id).is_some());
+    if let Err(error) = crate::upstream_keys::import_env_keys(pool, config).await {
+        tracing::warn!(error = %error, "sync do catálogo: falha ao importar chaves de ambiente");
+    }
+    let has_keyed_upstream =
+        crate::upstream_keys::any_enabled_upstream_has_keys(pool, config).await;
     let models_dev = if has_keyed_upstream {
         load_models_dev(http, config).await
     } else {
@@ -193,11 +194,37 @@ pub async fn sync_catalog(
             tracing::debug!(upstream = %upstream.id, "sync do catálogo ignorado: provedor desativado");
             continue;
         }
-        let Some(api_key) = config.upstream_key(&upstream.id) else {
-            tracing::debug!(upstream = %upstream.id, "sync do catálogo ignorado: API key ausente");
-            continue;
+        let keys = match crate::upstream_keys::ready_keys_for_sync(pool, config, &upstream.id).await
+        {
+            Ok(keys) => keys,
+            Err(error) => {
+                let message = format!("{error:#}");
+                record_run(
+                    pool,
+                    &upstream.id,
+                    SYNC_KIND_CATALOG,
+                    Utc::now(),
+                    "error",
+                    Some(&message),
+                    0,
+                    0,
+                    &[],
+                )
+                .await;
+                let report = SyncReport::failed(&upstream.id, message, 0);
+                log_report("catálogo", &report);
+                reports.push(report);
+                continue;
+            }
         };
-        let report = sync_catalog_one(pool, http, upstream, api_key, models_dev.as_ref()).await;
+        if keys.is_empty() {
+            tracing::debug!(
+                upstream = %upstream.id,
+                "sync do catálogo ignorado: nenhuma API key ativa/disponível"
+            );
+            continue;
+        }
+        let report = sync_catalog_one(pool, http, upstream, &keys, models_dev.as_ref()).await;
         log_report("catálogo", &report);
         reports.push(report);
     }
@@ -211,14 +238,33 @@ async fn sync_catalog_one(
     pool: &PgPool,
     http: &reqwest::Client,
     upstream: &UpstreamConfig,
-    api_key: &str,
+    keys: &[crate::upstream_keys::PooledKey],
     models_dev: Option<&ModelsDevCatalog>,
 ) -> SyncReport {
     let started_at = Utc::now();
-    let fetch = match fetch_upstream(http, upstream, api_key, models_dev).await {
-        Ok(fetch) => fetch,
-        Err(error) => {
-            let message = format!("{error:#}");
+    let mut last_error: Option<String> = None;
+    let mut fetched = None;
+    for key in keys {
+        match fetch_upstream(http, upstream, &key.secret, models_dev).await {
+            Ok(fetch) => {
+                fetched = Some(fetch);
+                break;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    upstream = %upstream.id,
+                    key_id = %key.id,
+                    "falha ao buscar catálogo com chave de provedor; tentando próxima"
+                );
+                last_error = Some(format!("{error:#}"));
+            }
+        }
+    }
+    let fetch = match fetched {
+        Some(fetch) => fetch,
+        None => {
+            let message = last_error
+                .unwrap_or_else(|| "nenhuma chave de provedor disponível para o catálogo".into());
             record_run(
                 pool,
                 &upstream.id,
@@ -799,7 +845,7 @@ async fn run_job(state: &AppState, job: DailyJob) {
 /// after its previous scheduled slot (first boot or a missed run); otherwise it
 /// waits for the next slot. At boot the catalog job runs before the prices job
 /// so prices apply to fresh catalog rows.
-pub fn spawn_sync_loop(state: AppState) {
+pub fn spawn_sync_loop(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         for job in [DailyJob::Catalog, DailyJob::Prices] {
             let schedule = job.schedule(&state.config);
@@ -857,7 +903,7 @@ pub fn spawn_sync_loop(state: AppState) {
                 }
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]

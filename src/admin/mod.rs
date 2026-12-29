@@ -14,6 +14,7 @@ pub mod models;
 pub mod monitoring;
 pub mod overview;
 pub mod performance;
+pub mod providers;
 pub mod session;
 pub mod totp;
 pub mod users;
@@ -89,6 +90,15 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/v1/admin/providers/availability",
             patch(models::update_provider_availability),
+        )
+        .route("/v1/admin/providers", get(providers::list_providers))
+        .route(
+            "/v1/admin/providers/{upstream}/keys",
+            post(providers::create_provider_key),
+        )
+        .route(
+            "/v1/admin/providers/{upstream}/keys/{id}",
+            patch(providers::update_provider_key).delete(providers::revoke_provider_key),
         )
         .route("/v1/admin/audit", get(audit::list_audit))
 }

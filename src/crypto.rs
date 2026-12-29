@@ -309,6 +309,25 @@ impl Crypto {
         self.encrypt(email, &format!("user_identities:{identity_id}:email"))
     }
 
+    fn upstream_key_aad(key_id: Uuid) -> String {
+        format!("upstream_api_keys:{key_id}:secret")
+    }
+
+    pub fn encrypt_upstream_key(&self, key_id: Uuid, secret: &str) -> Result<String> {
+        self.encrypt(secret, &Self::upstream_key_aad(key_id))
+    }
+
+    pub fn decrypt_upstream_key(&self, key_id: Uuid, encoded: &str) -> Result<String> {
+        self.decrypt(encoded, &Self::upstream_key_aad(key_id))
+    }
+
+    /// Keyed fingerprint used to prevent duplicate provider keys and to link
+    /// environment-bootstrapped keys to their database rows without storing
+    /// the raw secret.
+    pub fn upstream_key_fingerprint(&self, upstream: &str, secret: &str) -> String {
+        self.blind_index("upstream-api-key", &format!("{upstream}\0{secret}"))
+    }
+
     pub fn encrypt_login_verifier(&self, state_hash: &str, verifier: &str) -> Result<String> {
         self.encrypt(
             verifier,

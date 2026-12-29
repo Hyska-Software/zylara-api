@@ -11,8 +11,9 @@ use crate::config::Config;
 use crate::mailer::Mailer;
 use crate::rate_limit::RateLimiter;
 
-/// Máximo de conexões do pool principal (informado no `/healthz` e usado por `connect_db`).
-pub const DB_POOL_MAX_CONNECTIONS: u32 = 10;
+/// Default máximo de conexões do pool principal (usado por `connect_db` e pelo
+/// default de `DB_POOL_MAX_CONNECTIONS`; `/healthz` informa o valor efetivo).
+pub const DEFAULT_DB_POOL_MAX_CONNECTIONS: u32 = 32;
 
 #[derive(Debug, Clone)]
 pub struct GoogleJwk {
@@ -28,6 +29,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub mailer: Arc<dyn Mailer>,
     pub rate_limiter: Arc<RateLimiter>,
+    pub provider_keys: Arc<crate::upstream_keys::ProviderKeyPool>,
     pub password_semaphore: Arc<Semaphore>,
     pub inference_semaphore: Arc<Semaphore>,
     pub google_jwks: Arc<tokio::sync::Mutex<Option<(Instant, Vec<GoogleJwk>)>>>,
@@ -53,6 +55,7 @@ impl AppState {
             config: Arc::new(config),
             mailer,
             rate_limiter: Arc::new(RateLimiter::new()),
+            provider_keys: Arc::new(crate::upstream_keys::ProviderKeyPool::new()),
             password_semaphore: Arc::new(Semaphore::new(password_permits)),
             inference_semaphore: Arc::new(Semaphore::new(inference_permits)),
             google_jwks: Arc::new(tokio::sync::Mutex::new(None)),
@@ -96,8 +99,15 @@ pub fn default_http_client() -> reqwest::Client {
 }
 
 pub async fn connect_db(database_url: &str) -> anyhow::Result<PgPool> {
+    connect_db_with_max(database_url, DEFAULT_DB_POOL_MAX_CONNECTIONS).await
+}
+
+pub async fn connect_db_with_max(
+    database_url: &str,
+    max_connections: u32,
+) -> anyhow::Result<PgPool> {
     let pool = PgPoolOptions::new()
-        .max_connections(DB_POOL_MAX_CONNECTIONS)
+        .max_connections(max_connections.max(1))
         .acquire_timeout(Duration::from_secs(10))
         .connect(database_url)
         .await?;

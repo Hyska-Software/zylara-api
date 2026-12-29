@@ -106,11 +106,11 @@ Após a migration `0004_security.sql` em uma base antiga: rode `backfill-encrypt
 
 1. `logging::init()` inicializa o subscriber (console sanitizado + persistência assíncrona em `active_logs`).
 2. `Config::from_env()` carrega e valida toda a configuração; em `APP_ENV=production` a validação é **fail-closed**.
-3. `connect_db` (pool máximo de 10 conexões, timeout de aquisição de 10 s) e `run_migrations` (`sqlx::migrate!("./migrations")`).
+3. `connect_db_with_max` (pool com `DB_POOL_MAX_CONNECTIONS`, padrão 32, timeout de aquisição de 10 s; `connect_db` mantém o default para CLIs/testes) e `run_migrations` (`sqlx::migrate!("./migrations")`).
 4. `log_handle.attach_pool(pool)` liga a persistência de logs ao pool.
 5. `SmtpMailer::from_config` (em dev aponta para Mailpit).
 6. `--sync-models-only` executa o sync e encerra.
-7. `AppState::new` e início dos loops em background: `spawn_cleanup_loop`, `spawn_sync_loop`, `monitoring::spawn_monitoring_loop`, `host_metrics::spawn_host_metrics_loop`.
+7. `AppState::new`, importação idempotente das chaves de provedores do ambiente (`upstream_keys::import_env_keys`), início do cleanup em todas as instâncias (`spawn_cleanup_loop`) e do coordenador de liderança (`background::spawn_background_coordinator`), que só executa sync, monitoramento e métricas do host enquanto detém o advisory lock Postgres.
 8. `build_router(state)` + `axum::serve` com `ConnectInfo<SocketAddr>` e shutdown gracioso (SIGINT/SIGTERM), seguido de `log_handle.flush()`.
 
 ### Roteador e middlewares (`src/lib.rs`)
@@ -157,7 +157,9 @@ Campos compartilhados: `pool: PgPool`, `http: reqwest::Client`, `config: Arc<Con
 | `src/credits/` | `quota.rs` (limites, período mensal UTC, spendable), `holds.rs` (hold/settle/release/cleanup), `ledger.rs` (movimentos e ajustes admin idempotentes) |
 | `src/billing/` | `stripe.rs` (REST/assinatura), `checkout.rs` (packs, checkout, portal), `webhooks.rs` (eventos, refund/dispute) |
 | `src/inference/` | `router.rs` (entrada dos 4 protocolos), `proxy.rs` (pass-through, streaming, tee de uso, liquidação), `usage_parse.rs` (parsers SSE/JSON e estimativas), `upstream.rs` (URL, headers, limites de saída) |
-| `src/admin/` | console privado: `auth.rs`, `totp.rs`, `keys.rs`, `session.rs`, `overview.rs`, `users.rs`, `credits.rs`, `api_keys.rs`, `models.rs`, `audit.rs`, `monitoring.rs`, `performance.rs` |
+| `src/background.rs` | Coordenador de liderança por advisory lock Postgres: somente o líder roda sync, monitoramento e métricas do host; cleanup é idempotente em todas as instâncias |
+| `src/upstream_keys.rs` | Pool gerenciado de chaves dos provedores: importação idempotente das chaves de ambiente, criptografia em repouso, cache de 5 s, rodízio, cooldown e failover |
+| `src/admin/` | console privado: `auth.rs`, `totp.rs`, `keys.rs`, `session.rs`, `overview.rs`, `users.rs`, `credits.rs`, `api_keys.rs`, `models.rs`, `providers.rs` (chaves de provedores), `audit.rs`, `monitoring.rs`, `performance.rs` |
 | `src/audit.rs` | trilhas de auditoria admin append-only (`admin_audit_log`), metadados sanitizados |
 | `src/monitoring.rs` | motor de alertas (8 regras), persistência, notificações opcionais, loop de 60 s |
 | `src/host_metrics.rs` | parser do node_exporter (formato Prometheus), derivação de CPU%/taxas, coleta periódica, retenção |
@@ -242,7 +244,7 @@ Estas regras **não são negociáveis**; qualquer código novo deve preservá-la
 | --- | --- |
 | Identidade/auth | `users`, `user_identities`, `email_tokens`, `browser_sessions`, `oauth_clients`, `oauth_codes`, `oauth_access_tokens`, `oauth_refresh_tokens`, `oauth_login_states`, `rate_limit_buckets`, `security_audit_log` |
 | Créditos/billing | `wallets`, `credit_holds`, `credit_ledger`, `purchases`, `stripe_events`, `account_limits` |
-| Catálogo | `upstream_models`, `model_prices`, `model_sync_runs` |
+| Catálogo | `upstream_models`, `model_prices`, `model_sync_runs`, `upstream_api_keys` (segredos cifrados, fingerprint HMAC, status/cooldown) |
 | Uso/inferência | `api_keys`, `usage_records` (tokens, cache, `cost_micro_usd`, `latency_ms`, `ttft_ms`, `price_snapshot`, `usage_estimated`, `http_status`, `error_code`) |
 | Operação/logs | `active_logs` |
 | Admin | `admin_users`, `admin_sessions`, `admin_audit_log`, `upstream_admin_state` |
@@ -280,11 +282,12 @@ Estas regras **não são negociáveis**; qualquer código novo deve preservá-la
 
 | Loop | Onde | Frequência | Função |
 | --- | --- | --- | --- |
-| Limpeza | `state::spawn_cleanup_loop` | 1 h | linhas transitórias de auth/rate limit, `active_logs` além da retenção, `monitoring_host_samples` além da retenção e heartbeat de cleanup em `HealthState` |
-| Sync diário | `models::sync::spawn_sync_loop` | conforme agenda (19h/20h no TZ) | catálogo e preços; registra `model_sync_runs` |
-| Monitoramento | `monitoring::spawn_monitoring_loop` | `MONITORING_EVAL_INTERVAL_SECS` (60 s) | avalia as 8 regras fixas, persiste alertas, notifica canais opcionais |
-| Métricas do host | `host_metrics::spawn_host_metrics_loop` | `HOST_METRICS_INTERVAL_SECS` (10 s) | scrape de `HOST_METRICS_URL`, grava `monitoring_host_samples`; desativado se a env estiver vazia |
+| Limpeza | `state::spawn_cleanup_loop` | 1 h | roda em **todas** as instâncias (deletes idempotentes): linhas transitórias de auth/rate limit, `active_logs` além da retenção, `monitoring_host_samples` além da retenção e heartbeat local de cleanup em `HealthState` |
+| Sync diário | `models::sync::spawn_sync_loop` | conforme agenda (19h/20h no TZ) | somente líder: catálogo (pool de chaves com failover) e preços; registra `model_sync_runs` |
+| Monitoramento | `monitoring::spawn_monitoring_loop` | `MONITORING_EVAL_INTERVAL_SECS` (60 s) | somente líder: avalia as 8 regras fixas, persiste alertas, notifica canais opcionais |
+| Métricas do host | `host_metrics::spawn_host_metrics_loop` | `HOST_METRICS_INTERVAL_SECS` (10 s) | somente líder: scrape de `HOST_METRICS_URL`, grava `monitoring_host_samples`; desativado se a env estiver vazia |
 
+- O coordenador (`background::spawn_background_coordinator`) usa `pg_try_advisory_lock` em conexão dedicada (fora do pool), com heartbeat de 10 s e backoff de retentativa; ao perder a liderança aborta os handles e outro processo assume. `spawn_sync_loop`, `spawn_monitoring_loop` e `spawn_host_metrics_loop` retornam `JoinHandle<()>`.
 - Os loops devem ser **resilientes**: registrar erro e continuar, nunca `unwrap()` em dados de rede/banco que derrube o worker. Em falha, logue sem URL/segredo/destinatário. O monitoramento usa `MissedTickBehavior::Delay`.
 - O primeiro scrape do host não tem amostra anterior: `cpuPercent` e taxas ficam `null` até a segunda amostra; contadores que diminuem (reset) viram `null`, nunca picos falsos.
 - **Regras de alerta fixas (8):** `stripe_events_unhealthy`, `sync_catalog_unhealthy`, `sync_prices_unhealthy`, `cleanup_unhealthy`, `inference_5xx_rate_high` (≥20 req e ≥5% 5xx em 15 min), `credit_holds_stale` (held expirado há >1 h), `wallet_ledger_mismatch`, `admin_login_failures_high` (≥5 em 15 min). Ciclo de vida `open`/`acknowledged`/`resolved`; alerta resolvido que volta reabre como `open`; notificação só para `open`, com cooldown (`MONITORING_ALERT_COOLDOWN_SECS`, ≥ intervalo de avaliação), e `last_notified_at` só avança se todos os canais configurados aceitarem. Sem canais, o alerta só aparece no painel. `POST /v1/admin/monitoring/evaluate` força avaliação; `POST …/alerts/{rule_key}/acknowledge` é idempotente em `acknowledged`, auditado (`admin.monitoring.alert_acknowledged`) e retorna 404 para inexistente/resolvido.
@@ -307,7 +310,7 @@ Toda configuração entra por `Config::from_env` (`src/config.rs`); adicione nov
 | Google OIDC | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URL` (default `${PUBLIC_API_URL}/auth/google/callback`), `GOOGLE_AUTH_URL`, `GOOGLE_TOKEN_URL`, `GOOGLE_JWKS_URL` (HTTPS em produção) |
 | Stripe | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_API_URL`, `STRIPE_SUCCESS_URL`, `STRIPE_CANCEL_URL`, `STRIPE_PORTAL_RETURN_URL`, `STRIPE_AUTOMATIC_TAX` (`true`) |
 | Rate limits | `INFERENCE_RPM` (120), `LOGIN_RPM` (30), `OAUTH_RPM` (60), `MUTATION_RPM` (60), `HEALTH_RPM` (120; `0` desativa health) — valores zero (fora health) são recusados em produção |
-| Limites/timeouts | `HOLD_TTL_SECS` (2100), `INFERENCE_CONCURRENCY` (64), `STREAMING_IDLE_TIMEOUT_SECS` (120), `STREAMING_TOTAL_TIMEOUT_SECS` (1800), `NON_STREAMING_TIMEOUT_SECS` (120) |
+| Limites/timeouts | `HOLD_TTL_SECS` (2100), `INFERENCE_CONCURRENCY` (64 no código; produção usa `128` explícito no compose), `DB_POOL_MAX_CONNECTIONS` (32; 5–80), `STREAMING_IDLE_TIMEOUT_SECS` (120), `STREAMING_TOTAL_TIMEOUT_SECS` (1800), `NON_STREAMING_TIMEOUT_SECS` (120) |
 | Catálogo/preços | `UPSTREAMS_CONFIG_PATH` (embutido), `CREDIT_PACKS_PATH` (embutido), `MODELS_DEV_URL` (`https://models.dev/api.json`), `SYNC_TIMEZONE` (`America/Sao_Paulo`), `CATALOG_SYNC_HOUR` (19), `PRICE_SYNC_HOUR` (20), `PRICE_MAX_CHANGE_FACTOR` (5.0, > 1), chaves `OPENAI_API_KEY`/`ANTHROPIC_API_KEY`/`GOOGLE_API_KEY`/`DEEPSEEK_API_KEY`/`MOONSHOT_API_KEY` (definidas por `api_key_env` em `upstreams.toml`) |
 | Logs | `ACTIVE_LOG_RETENTION_DAYS` (30; 1–3650) |
 | Admin | `ADMIN_LOGIN_MAX_ATTEMPTS` (5), `ADMIN_LOGIN_WINDOW_SECS` (900), `ADMIN_LOCKOUT_SECS` (900), `ADMIN_SESSION_IDLE_SECS` (900), `ADMIN_SESSION_ABSOLUTE_SECS` (28800; ≤ 24 h), `ADMIN_REAUTH_SECS` (300), `ADMIN_ALLOWED_CIDRS` (vazio); validação: `reauth <= idle <= absolute <= 24 h` |
@@ -326,7 +329,7 @@ Toda configuração entra por `Config::from_env` (`src/config.rs`); adicione nov
 
 - **Logs:** `tracing` com dois destinos — console sanitizado e `active_logs` em lote com fila limitada, retry curto e flush no shutdown. Use `tracing::{error,warn,info,debug}` com campos estruturados; **não** use `println!` no servidor (somente CLIs `admin`/`sync-models`/`backfill-encryption`). Nunca logue segredos/PII/corpo.
 - `x-request-id` é gerado pelo servidor e devolvido em toda resposta; o access log registra método, path sem query, route, status, latência, ator (`user_id`/`api_key_id`), `error_code`, `upstream`, `model_id` e metadados de uso. IP/User-Agent só como hash.
-- **Admin UI:** o painel `/admin/monitoring` usa `GET /v1/admin/monitoring?range=24h|7d`, `POST …/evaluate` e `POST …/alerts/{rule_key}/acknowledge`. O painel `/admin/performance` usa `GET /v1/admin/performance?range=1h|24h|7d` (buckets de 60 s/15 min/1 h; 60/96/168 pontos), que combina `monitoring_host_samples` + `active_logs` + `usage_records`. Ambos são `no-store` e `noindex` no site; o frontend vive no `LuminaSite`.
+- **Admin UI:** o painel `/admin/monitoring` usa `GET /v1/admin/monitoring?range=24h|7d`, `POST …/evaluate` e `POST …/alerts/{rule_key}/acknowledge`. O painel `/admin/performance` usa `GET /v1/admin/performance?range=1h|24h|7d` (buckets de 60 s/15 min/1 h; 60/96/168 pontos), que combina `monitoring_host_samples` + `active_logs` + `usage_records`. O painel `/admin/providers` usa `GET/POST/PATCH/DELETE /v1/admin/providers*` para o pool de chaves de provedores (segredos cifrados, nunca devolvidos após o cadastro; mutações exigem reautenticação e geram auditoria). Todos são `no-store` e `noindex` no site; o frontend vive no `LuminaSite`.
 - **Métricas do host em produção:** `docker-compose.prod.yml` sobe `prom/node-exporter:v1.8.2` na rede interna `zylara` (`172.30.0.5:9100`, sem portas publicadas), com `/proc`, `/sys` e `/` somente leitura. A API é apontada para `HOST_METRICS_URL=http://172.30.0.5:9100/metrics`. O parser lê apenas métricas agregadas (CPU, load, memória, swap, filesystem raiz, disco, rede, boot time); não armazene hostname/IP/labels.
 - **Runbook e backup:** `deploy/production/README.md` (stack, TLS do Postgres via `make-pg-certs.sh`, backup com `backup.sh`, OAuth Google, operação). Não coloque credenciais em docs, tickets ou logs.
 

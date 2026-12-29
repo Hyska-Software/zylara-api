@@ -2,20 +2,37 @@
 
 use axum::http::StatusCode;
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
 use crate::inference::usage_parse::Protocol;
 use crate::models::{ModelRow, RequestPlan};
 use crate::state::AppState;
+use crate::upstream_keys::KeyPoolError;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UpstreamTarget {
     pub id: String,
     pub base_url: String,
     pub api_key: String,
+    pub key_id: Uuid,
 }
 
-pub fn target_for(state: &AppState, model: &ModelRow) -> ApiResult<UpstreamTarget> {
+impl std::fmt::Debug for UpstreamTarget {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("UpstreamTarget")
+            .field("id", &self.id)
+            .field("base_url", &self.base_url)
+            .field("key_id", &self.key_id)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Returns the upstream target candidates in round-robin order from the managed
+/// key pool (environment-imported + admin-managed keys).
+pub async fn targets_for(state: &AppState, model: &ModelRow) -> ApiResult<Vec<UpstreamTarget>> {
     let upstream = state.config.upstream(&model.upstream).ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -23,18 +40,21 @@ pub fn target_for(state: &AppState, model: &ModelRow) -> ApiResult<UpstreamTarge
             "Upstream do modelo não está configurado.",
         )
     })?;
-    let api_key = state.config.upstream_key(&model.upstream).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "model_unavailable",
-            "Upstream do modelo está sem credencial no servidor.",
-        )
-    })?;
-    Ok(UpstreamTarget {
-        id: upstream.id.clone(),
-        base_url: upstream.base_url.trim_end_matches('/').to_string(),
-        api_key: api_key.to_string(),
-    })
+    let keys = state
+        .provider_keys
+        .resolve(state, &model.upstream)
+        .await
+        .map_err(KeyPoolError::into_api_error)?;
+    let base_url = upstream.base_url.trim_end_matches('/').to_string();
+    Ok(keys
+        .into_iter()
+        .map(|key| UpstreamTarget {
+            id: upstream.id.clone(),
+            base_url: base_url.clone(),
+            api_key: key.secret,
+            key_id: key.id,
+        })
+        .collect())
 }
 
 /// Percent-encodes one URL path segment, keeping unreserved characters.
@@ -167,6 +187,7 @@ mod tests {
             id: "test".into(),
             base_url: "https://upstream.test/v1".into(),
             api_key: "k".into(),
+            key_id: Uuid::nil(),
         };
         assert_eq!(
             build_upstream_url(&target, Protocol::OpenAiChat, "m", None).unwrap(),

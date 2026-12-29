@@ -5,8 +5,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use zylara_api::config::Config;
 use zylara_api::mailer::SmtpMailer;
-use zylara_api::models::sync::spawn_sync_loop;
-use zylara_api::state::{connect_db, run_migrations, AppState};
+use zylara_api::state::{connect_db_with_max, run_migrations, AppState};
 
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -33,7 +32,7 @@ async fn main() -> anyhow::Result<()> {
     let log_handle = zylara_api::logging::init();
 
     let config = Config::from_env().context("carregando configuração")?;
-    let pool = connect_db(&config.database_url)
+    let pool = connect_db_with_max(&config.database_url, config.db_pool_max_connections)
         .await
         .context("conectando ao PostgreSQL")?;
     run_migrations(&pool)
@@ -45,6 +44,9 @@ async fn main() -> anyhow::Result<()> {
 
     // One-shot CLI mode: `zylara-api --sync-models-only` exits after syncing.
     if std::env::args().any(|arg| arg == "--sync-models-only") {
+        zylara_api::upstream_keys::import_env_keys(&pool, &config)
+            .await
+            .context("importando chaves de provedores do ambiente")?;
         let reports = zylara_api::models::sync::sync_all(
             &pool,
             &zylara_api::state::default_http_client(),
@@ -71,10 +73,12 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let state = AppState::new(pool, config, mailer);
+    if let Err(error) = zylara_api::upstream_keys::import_env_keys(&state.pool, &state.config).await
+    {
+        tracing::warn!(error = %error, "falha ao importar chaves de provedores do ambiente");
+    }
     zylara_api::state::spawn_cleanup_loop(state.clone());
-    spawn_sync_loop(state.clone());
-    zylara_api::monitoring::spawn_monitoring_loop(state.clone());
-    zylara_api::host_metrics::spawn_host_metrics_loop(state.clone());
+    zylara_api::background::spawn_background_coordinator(state.clone());
 
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await

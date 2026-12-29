@@ -17,14 +17,14 @@ use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{Connection, PgPool};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -55,7 +55,8 @@ async fn reset_database(pool: &PgPool) {
                   upstream_models, model_prices, model_sync_runs, oauth_login_states,
                   rate_limit_buckets, security_audit_log, active_logs,
                   admin_users, admin_sessions, admin_audit_log, upstream_admin_state,
-                  monitoring_alert_state, monitoring_evaluation, monitoring_host_samples
+                  monitoring_alert_state, monitoring_evaluation, monitoring_host_samples,
+                  upstream_api_keys
                   RESTART IDENTITY CASCADE",
     )
     .execute(pool)
@@ -75,6 +76,10 @@ struct MockState {
     google_jwk: Value,
     upstream_last_body: Arc<Mutex<Option<Value>>>,
     upstream_last_auth: Arc<Mutex<Option<String>>>,
+    upstream_auth_log: Arc<Mutex<Vec<String>>>,
+    /// Optional per-Authorization-header rejection `(status, retry-after)` for
+    /// provider-key failover tests.
+    upstream_key_overrides: Arc<Mutex<HashMap<String, (u16, Option<String>)>>>,
     stripe_last_checkout: Arc<Mutex<Option<HashMap<String, String>>>>,
     /// `(input, output)` USD/MTok of `gpt-5.5-test` in the mock models.dev catalog.
     models_dev_price: Arc<Mutex<(f64, f64)>>,
@@ -85,7 +90,23 @@ async fn mock_models(AxumState(state): AxumState<MockState>, headers: HeaderMap)
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    *state.upstream_last_auth.lock().unwrap() = auth;
+    *state.upstream_last_auth.lock().unwrap() = auth.clone();
+    if let Some(auth_header) = auth.as_deref() {
+        state
+            .upstream_auth_log
+            .lock()
+            .unwrap()
+            .push(auth_header.to_string());
+        if let Some((status, retry_after)) = state
+            .upstream_key_overrides
+            .lock()
+            .unwrap()
+            .get(auth_header)
+            .cloned()
+        {
+            return mock_key_rejection(status, retry_after);
+        }
+    }
     Json(json!({
         "object": "list",
         "data": [
@@ -161,6 +182,21 @@ async fn mock_models_dev(AxumState(state): AxumState<MockState>) -> Response {
     .into_response()
 }
 
+fn mock_key_rejection(status: u16, retry_after: Option<String>) -> Response {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(retry_after) = retry_after {
+        builder = builder.header(header::RETRY_AFTER, retry_after);
+    }
+    builder
+        .body(Body::from(
+            r#"{"error":{"message":"mock provider rejection"}}"#,
+        ))
+        .unwrap()
+}
+
 async fn mock_responses(
     AxumState(state): AxumState<MockState>,
     headers: HeaderMap,
@@ -168,10 +204,27 @@ async fn mock_responses(
 ) -> Response {
     let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     *state.upstream_last_body.lock().unwrap() = Some(value);
-    *state.upstream_last_auth.lock().unwrap() = headers
+    let auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    *state.upstream_last_auth.lock().unwrap() = auth.clone();
+    if let Some(auth_header) = auth.as_deref() {
+        state
+            .upstream_auth_log
+            .lock()
+            .unwrap()
+            .push(auth_header.to_string());
+        if let Some((status, retry_after)) = state
+            .upstream_key_overrides
+            .lock()
+            .unwrap()
+            .get(auth_header)
+            .cloned()
+        {
+            return mock_key_rejection(status, retry_after);
+        }
+    }
     let stream = concat!(
         "event: response.output_text.delta\n",
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}\n\n",
@@ -254,6 +307,8 @@ async fn start_mock() -> (String, MockState) {
         }),
         upstream_last_body: Arc::new(Mutex::new(None)),
         upstream_last_auth: Arc::new(Mutex::new(None)),
+        upstream_auth_log: Arc::new(Mutex::new(Vec::new())),
+        upstream_key_overrides: Arc::new(Mutex::new(HashMap::new())),
         stripe_last_checkout: Arc::new(Mutex::new(None)),
         models_dev_price: Arc::new(Mutex::new((1.0, 10.0))),
     };
@@ -2607,7 +2662,7 @@ async fn healthz_reports_complete_safe_health_and_request_id() {
     assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
     assert!(value["uptimeSeconds"].is_u64());
     assert_eq!(value["checks"]["database"]["status"], "ok");
-    assert_eq!(value["checks"]["database"]["pool"]["max"], 10);
+    assert_eq!(value["checks"]["database"]["pool"]["max"], 32);
     assert_eq!(value["checks"]["migrations"]["status"], "ok");
     assert_eq!(value["checks"]["catalog"]["status"], "not_ready");
     assert_eq!(value["checks"]["catalog"]["modelsEnabled"], 0);
@@ -5363,6 +5418,821 @@ async fn performance_snapshot_reports_host_and_app_metrics() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+async fn insert_admin_provider_key(
+    env: &TestEnv,
+    upstream: &str,
+    label: &str,
+    secret: &str,
+    created_seconds_ago: i64,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    let encrypted = env
+        .state
+        .config
+        .crypto
+        .encrypt_upstream_key(id, secret)
+        .expect("encrypt provider key");
+    let fingerprint = env
+        .state
+        .config
+        .crypto
+        .upstream_key_fingerprint(upstream, secret);
+    let (prefix, last_four) = zylara_api::upstream_keys::key_hint(secret);
+    sqlx::query(
+        "INSERT INTO upstream_api_keys
+            (id, upstream, label, source, key_prefix, key_last_four, secret_enc,
+             fingerprint, status, created_at, updated_at)
+         VALUES ($1, $2, $3, 'admin', $4, $5, $6, $7, 'active',
+                 now() - ($8::bigint * interval '1 second'), now())",
+    )
+    .bind(id)
+    .bind(upstream)
+    .bind(label)
+    .bind(prefix)
+    .bind(last_four)
+    .bind(encrypted)
+    .bind(fingerprint)
+    .bind(created_seconds_ago)
+    .execute(&env.pool)
+    .await
+    .expect("insert provider key");
+    id
+}
+
+#[tokio::test]
+async fn admin_provider_keys_crud_is_secure() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let creds = seed_admin(&env, "Owner").await;
+    let (cookie, csrf, _) = admin_login_success(&env, &creds).await;
+    let write_headers = admin_write_headers(&cookie, &csrf);
+    let user = bootstrap_user(&env, "provider-keys-user@example.com").await;
+
+    // Admin isolation: a normal user cookie cannot list provider keys.
+    let (status, _, _) = send(
+        &env.app,
+        get_request("/v1/admin/providers", &[("cookie", &user.cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // GET imports the environment key and never exposes raw secrets.
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/providers", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let listed_text = String::from_utf8_lossy(&body);
+    assert!(!listed_text.contains("sk-upstream-test"));
+    let listed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(listed["limits"]["maxKeysPerUpstream"], 20);
+    let openai = listed["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["id"] == "openai")
+        .expect("openai provider");
+    let env_key = &openai["keys"][0];
+    assert_eq!(env_key["source"], "env");
+    assert_eq!(env_key["label"], "Ambiente (OPENAI_API_KEY)");
+    assert_eq!(env_key["lastFour"], "test");
+    assert_eq!(env_key["status"], "active");
+    let env_key_id = Uuid::parse_str(env_key["id"].as_str().unwrap()).unwrap();
+
+    // Mutations require CSRF/Origin and a recent two-key reauthentication.
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/providers/openai/keys",
+            &json!({ "label": "Sem CSRF", "secret": "sk-admin-provider-key-0001" }),
+            &[
+                ("cookie", &cookie),
+                ("origin", ADMIN_ORIGIN),
+                ("sec-fetch-site", "same-site"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "invalid_admin_csrf");
+
+    sqlx::query(
+        "UPDATE admin_sessions SET reauth_at = now() - interval '10 minutes' WHERE admin_id = $1",
+    )
+    .bind(creds.id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/providers/openai/keys",
+            &json!({ "label": "Conta 2", "secret": "sk-admin-provider-key-0001" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "admin_reauth_required");
+    sqlx::query("UPDATE admin_sessions SET reauth_at = now() WHERE admin_id = $1")
+        .bind(creds.id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    let secret = "sk-admin-provider-key-0001";
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/providers/openai/keys",
+            &json!({ "label": "Conta 2", "secret": secret }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let created_text = String::from_utf8_lossy(&body);
+    assert!(!created_text.contains(secret));
+    let created: Value = serde_json::from_slice(&body).unwrap();
+    let key_id = Uuid::parse_str(created["key"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(created["key"]["label"], "Conta 2");
+    assert_eq!(created["key"]["source"], "admin");
+    assert_eq!(created["key"]["keyPrefix"], "sk-adm");
+    assert_eq!(created["key"]["lastFour"], "0001");
+    assert_eq!(created["key"]["status"], "active");
+
+    // Encrypted at rest, decryptable with the row-specific AAD.
+    let (encrypted, source): (String, String) =
+        sqlx::query_as("SELECT secret_enc, source FROM upstream_api_keys WHERE id = $1")
+            .bind(key_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(source, "admin");
+    assert_ne!(encrypted, secret);
+    assert!(!encrypted.contains(secret));
+    assert_eq!(
+        env.state
+            .config
+            .crypto
+            .decrypt_upstream_key(key_id, &encrypted)
+            .unwrap(),
+        secret
+    );
+    // Env key is imported encrypted as well.
+    let env_encrypted: String =
+        sqlx::query_scalar("SELECT secret_enc FROM upstream_api_keys WHERE id = $1")
+            .bind(env_key_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(!env_encrypted.contains("sk-upstream-test"));
+
+    // Duplicate secret is rejected (env key included).
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/providers/openai/keys",
+            &json!({ "label": "Duplicada", "secret": secret }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "provider_key_duplicate");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/providers/openai/keys",
+            &json!({ "label": "Env duplicada", "secret": "sk-upstream-test" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "provider_key_duplicate");
+
+    // Invalid secret/label are rejected with a stable code.
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/providers/openai/keys",
+            &json!({ "label": "Inválida", "secret": "short" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response_error_code(&body), "invalid_provider_key");
+
+    // List contains both keys, only masked.
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/providers", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let list_text = String::from_utf8_lossy(&body);
+    assert!(!list_text.contains(secret));
+    let list: Value = serde_json::from_slice(&body).unwrap();
+    let openai = list["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["id"] == "openai")
+        .unwrap();
+    assert_eq!(openai["keys"].as_array().unwrap().len(), 2);
+
+    // PATCH label + disable, then re-enable.
+    let (status, _, body) = send(
+        &env.app,
+        Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("/v1/admin/providers/openai/keys/{key_id}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("cookie", &cookie)
+            .header("origin", ADMIN_ORIGIN)
+            .header("sec-fetch-site", "same-site")
+            .header("x-zylara-admin-csrf", &csrf)
+            .body(Body::from(
+                json!({ "label": "Conta renomeada", "enabled": false }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let updated: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(updated["key"]["status"], "disabled");
+    assert_eq!(updated["key"]["label"], "Conta renomeada");
+    assert!(updated["key"]["cooldownUntil"].is_null());
+
+    let (status, _, body) = send(
+        &env.app,
+        Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("/v1/admin/providers/openai/keys/{key_id}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("cookie", &cookie)
+            .header("origin", ADMIN_ORIGIN)
+            .header("sec-fetch-site", "same-site")
+            .header("x-zylara-admin-csrf", &csrf)
+            .body(Body::from(json!({ "enabled": true }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let updated: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(updated["key"]["status"], "active");
+
+    // DELETE revokes, clears the ciphertext and keeps fingerprint for dedupe.
+    let (status, _, body) = send(
+        &env.app,
+        Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/v1/admin/providers/openai/keys/{key_id}"))
+            .header("cookie", &cookie)
+            .header("origin", ADMIN_ORIGIN)
+            .header("sec-fetch-site", "same-site")
+            .header("x-zylara-admin-csrf", &csrf)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let revoked: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(revoked["revoked"], true);
+    let (status_str, secret_enc): (String, Option<String>) =
+        sqlx::query_as("SELECT status, secret_enc FROM upstream_api_keys WHERE id = $1")
+            .bind(key_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(status_str, "revoked");
+    assert!(secret_enc.is_none());
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/admin/providers", &[("cookie", &cookie)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let list: Value = serde_json::from_slice(&body).unwrap();
+    let openai = list["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["id"] == "openai")
+        .unwrap();
+    assert_eq!(openai["keys"].as_array().unwrap().len(), 1);
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/providers/openai/keys",
+            &json!({ "label": "Reusar revogada", "secret": secret }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "provider_key_duplicate");
+
+    // Limit: 20 non-revoked keys per upstream (1 env + 19 inserted).
+    for index in 0..19 {
+        insert_admin_provider_key(
+            &env,
+            "openai",
+            &format!("Limite {index}"),
+            &format!("sk-limit-key-{index:04}-abcdef"),
+            index,
+        )
+        .await;
+    }
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/providers/openai/keys",
+            &json!({ "label": "Além do limite", "secret": "sk-one-more-key-0001" }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "provider_key_limit_reached");
+
+    // Audit trail covers every action and never contains the secret.
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM admin_audit_log
+          WHERE target_type = 'provider_key' AND target_id = $1
+          ORDER BY created_at, id",
+    )
+    .bind(key_id.to_string())
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        actions,
+        vec![
+            "admin.provider_key.created".to_string(),
+            "admin.provider_key.disabled".to_string(),
+            "admin.provider_key.enabled".to_string(),
+            "admin.provider_key.revoked".to_string(),
+        ]
+    );
+    let leaked_audit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM admin_audit_log
+          WHERE COALESCE(metadata::text, '') LIKE '%' || $1 || '%'",
+    )
+    .bind(secret)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(leaked_audit, 0);
+}
+
+#[tokio::test]
+async fn provider_keys_failover_cooldown_and_no_double_failure_charge() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let creds = seed_admin(&env, "Owner").await;
+    let (cookie, csrf, _) = admin_login_success(&env, &creds).await;
+    let write_headers = admin_write_headers(&cookie, &csrf);
+
+    // Register a second OpenAI key through the admin API.
+    let admin_secret = "sk-failover-admin-key-0002";
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/admin/providers/openai/keys",
+            &json!({ "label": "Failover", "secret": admin_secret }),
+            &write_headers,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let admin_key_id = Uuid::parse_str(
+        serde_json::from_slice::<Value>(&body).unwrap()["key"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    // Populate catalog + prices (uses the environment key).
+    let reports = sync_all(&env.pool, &env.state.http, &env.state.config).await;
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].ok, "{:?}", reports[0].error);
+
+    let env_key_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM upstream_api_keys WHERE upstream = 'openai' AND source = 'env'",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+
+    // Prepare a funded inference user/API key.
+    let user = bootstrap_user(&env, "provider-failover@example.com").await;
+    let api_key = create_api_key(&env, &user.access_token).await;
+    let auth = bearer(&api_key);
+    sqlx::query(
+        "INSERT INTO wallets (user_id, balance_micro_usd) VALUES ($1, 5000000)
+         ON CONFLICT (user_id) DO UPDATE SET balance_micro_usd = 5000000",
+    )
+    .bind(user.user_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    let inference_body = json!({
+        "model": "gpt-5.5-test",
+        "input": "hello there",
+        "stream": true
+    });
+    let env_auth = "Bearer sk-upstream-test".to_string();
+    let admin_auth = format!("Bearer {admin_secret}");
+    env.mock.upstream_auth_log.lock().unwrap().clear();
+    // The admin key was created before the env key was imported during sync, so
+    // it is first in round-robin order; make it return 429.
+    env.mock
+        .upstream_key_overrides
+        .lock()
+        .unwrap()
+        .insert(admin_auth.clone(), (429, Some("60".to_string())));
+
+    // First request: first key gets 429 and the pool fails over to the next.
+    let (status, _, streamed) = send(
+        &env.app,
+        post_json_request(
+            "/v1/responses",
+            &inference_body,
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&streamed)
+    );
+    assert_eq!(
+        *env.mock.upstream_auth_log.lock().unwrap(),
+        vec![admin_auth.clone(), env_auth.clone()]
+    );
+
+    let (admin_error, admin_cooldown_ok, admin_failures): (Option<String>, bool, i32) =
+        sqlx::query_as(
+            "SELECT last_error_code, cooldown_until > now(), consecutive_failures
+               FROM upstream_api_keys WHERE id = $1",
+        )
+        .bind(admin_key_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(admin_error.as_deref(), Some("rate_limited"));
+    assert!(admin_cooldown_ok);
+    assert_eq!(admin_failures, 1);
+    let env_success: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT last_success_at FROM upstream_api_keys WHERE id = $1")
+            .bind(env_key_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert!(env_success.is_some());
+
+    // Wait for the stream settlement transaction (one completed usage only).
+    let mut usage_rows: Vec<(String, String, Option<String>)> = Vec::new();
+    for _ in 0..100 {
+        usage_rows = sqlx::query_as(
+            "SELECT status, upstream, error_code FROM usage_records
+              WHERE user_id = $1 ORDER BY created_at DESC",
+        )
+        .bind(user.user_id)
+        .fetch_all(&env.pool)
+        .await
+        .unwrap();
+        if usage_rows.first().is_some_and(|row| row.0 == "completed") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(usage_rows.len(), 1);
+    assert_eq!(usage_rows[0].0, "completed");
+    assert_eq!(usage_rows[0].1, "openai");
+
+    // Second request: the rate-limited key is in cooldown and is skipped entirely.
+    env.mock.upstream_auth_log.lock().unwrap().clear();
+    let (status, _, _) = send(
+        &env.app,
+        post_json_request(
+            "/v1/responses",
+            &inference_body,
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        *env.mock.upstream_auth_log.lock().unwrap(),
+        vec![env_auth.clone()]
+    );
+
+    // Third request: only the remaining key is ready; its 429 exhausts the pool.
+    env.mock
+        .upstream_key_overrides
+        .lock()
+        .unwrap()
+        .insert(env_auth.clone(), (429, Some("30".to_string())));
+    env.mock.upstream_auth_log.lock().unwrap().clear();
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/responses",
+            &inference_body,
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error"]["code"], "rate_limited");
+    assert_eq!(
+        *env.mock.upstream_auth_log.lock().unwrap(),
+        vec![env_auth.clone()]
+    );
+    let held: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM credit_holds WHERE user_id = $1 AND status = 'held'",
+    )
+    .bind(user.user_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(held, 0);
+    let mut failed_usage = 0_i64;
+    for _ in 0..100 {
+        failed_usage = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM usage_records
+              WHERE user_id = $1 AND status = 'error' AND error_code = 'rate_limited'",
+        )
+        .bind(user.user_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        if failed_usage == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        failed_usage, 1,
+        "a failed request records usage exactly once"
+    );
+
+    // 401 on both keys: tries each key, cools both as unauthorized, then fails
+    // the request once without leaking a hold.
+    env.mock
+        .upstream_key_overrides
+        .lock()
+        .unwrap()
+        .insert(env_auth.clone(), (401, None));
+    env.mock
+        .upstream_key_overrides
+        .lock()
+        .unwrap()
+        .insert(admin_auth.clone(), (401, None));
+    sqlx::query("UPDATE upstream_api_keys SET cooldown_until = NULL WHERE upstream = 'openai'")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    env.state.provider_keys.invalidate().await;
+    env.mock.upstream_auth_log.lock().unwrap().clear();
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/responses",
+            &inference_body,
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error"]["code"], "upstream_unavailable");
+    assert_eq!(env.mock.upstream_auth_log.lock().unwrap().len(), 2);
+    let unauthorized_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM upstream_api_keys
+          WHERE upstream = 'openai' AND last_error_code = 'unauthorized'",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(unauthorized_rows, 2);
+
+    // 400 is a client error: no failover and no key penalty.
+    env.mock
+        .upstream_key_overrides
+        .lock()
+        .unwrap()
+        .insert(env_auth.clone(), (400, None));
+    env.mock
+        .upstream_key_overrides
+        .lock()
+        .unwrap()
+        .insert(admin_auth.clone(), (400, None));
+    sqlx::query(
+        "UPDATE upstream_api_keys
+            SET cooldown_until = NULL, last_error_code = NULL,
+                last_error_at = NULL, consecutive_failures = 0
+          WHERE upstream = 'openai'",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    env.state.provider_keys.invalidate().await;
+    env.mock.upstream_auth_log.lock().unwrap().clear();
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/responses",
+            &inference_body,
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error"]["code"], "bad_request");
+    assert_eq!(env.mock.upstream_auth_log.lock().unwrap().len(), 1);
+    let penalized: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM upstream_api_keys
+          WHERE upstream = 'openai' AND (last_error_code IS NOT NULL OR cooldown_until IS NOT NULL)",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(penalized, 0);
+}
+
+#[tokio::test]
+async fn env_provider_keys_import_is_idempotent_and_sync_uses_admin_pool() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    zylara_api::upstream_keys::import_env_keys(&env.pool, &env.state.config)
+        .await
+        .unwrap();
+    zylara_api::upstream_keys::import_env_keys(&env.pool, &env.state.config)
+        .await
+        .unwrap();
+    let keys: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+        "SELECT id, label, source, key_last_four FROM upstream_api_keys WHERE upstream = 'openai'",
+    )
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].1, "Ambiente (OPENAI_API_KEY)");
+    assert_eq!(keys[0].2, "env");
+    assert_eq!(keys[0].3, "test");
+    let encrypted: String =
+        sqlx::query_scalar("SELECT secret_enc FROM upstream_api_keys WHERE id = $1")
+            .bind(keys[0].0)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        env.state
+            .config
+            .crypto
+            .decrypt_upstream_key(keys[0].0, &encrypted)
+            .unwrap(),
+        "sk-upstream-test"
+    );
+
+    // Disabling the env key survives another import; admin keys keep working
+    // even when Config has no environment key at all.
+    sqlx::query("UPDATE upstream_api_keys SET status = 'disabled' WHERE id = $1")
+        .bind(keys[0].0)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    zylara_api::upstream_keys::import_env_keys(&env.pool, &env.state.config)
+        .await
+        .unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM upstream_api_keys WHERE id = $1")
+        .bind(keys[0].0)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "disabled");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM upstream_api_keys WHERE upstream = 'openai'",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+
+    let first_admin =
+        insert_admin_provider_key(&env, "openai", "Admin 1", "sk-admin-sync-first-0001", 60).await;
+    let second_admin =
+        insert_admin_provider_key(&env, "openai", "Admin 2", "sk-admin-sync-second-0002", 30).await;
+    let _ = first_admin;
+
+    let mut config = (*env.state.config).clone();
+    config.upstream_keys.clear();
+
+    // Without the env key, sync uses the active admin pool (first key succeeds).
+    env.mock.upstream_auth_log.lock().unwrap().clear();
+    let reports = sync_catalog(&env.pool, &env.state.http, &config).await;
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].ok, "{:?}", reports[0].error);
+    assert_eq!(
+        env.mock.upstream_last_auth.lock().unwrap().as_deref(),
+        Some("Bearer sk-admin-sync-first-0001")
+    );
+
+    // First admin key gets 429 for the models fetch; sync fails over to the second.
+    env.mock.upstream_auth_log.lock().unwrap().clear();
+    env.mock.upstream_key_overrides.lock().unwrap().insert(
+        "Bearer sk-admin-sync-first-0001".to_string(),
+        (429, Some("60".to_string())),
+    );
+    let reports = sync_catalog(&env.pool, &env.state.http, &config).await;
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].ok, "{:?}", reports[0].error);
+    assert_eq!(
+        *env.mock.upstream_auth_log.lock().unwrap(),
+        vec![
+            "Bearer sk-admin-sync-first-0001".to_string(),
+            "Bearer sk-admin-sync-second-0002".to_string(),
+        ]
+    );
+    let _ = second_admin;
+}
+
+#[tokio::test]
+async fn background_leader_advisory_lock_is_exclusive() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let url = env.state.config.database_url.clone();
+    let mut first = zylara_api::background::connect_leader_connection(&url)
+        .await
+        .expect("first leader connection");
+    let mut second = zylara_api::background::connect_leader_connection(&url)
+        .await
+        .expect("second leader connection");
+    assert!(zylara_api::background::try_acquire_leader_lock(&mut first)
+        .await
+        .unwrap());
+    assert!(
+        !zylara_api::background::try_acquire_leader_lock(&mut second)
+            .await
+            .unwrap()
+    );
+    first.close().await.expect("close first leader connection");
+    // Closing the session releases the session advisory lock (allow a short TCP
+    // teardown delay on the server side).
+    let mut reacquired = false;
+    for _ in 0..40 {
+        if zylara_api::background::try_acquire_leader_lock(&mut second)
+            .await
+            .unwrap()
+        {
+            reacquired = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        reacquired,
+        "follower should acquire the lock after leader disconnect"
+    );
+    second
+        .close()
+        .await
+        .expect("close second leader connection");
 }
 
 #[tokio::test]

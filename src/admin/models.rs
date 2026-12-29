@@ -26,7 +26,7 @@ fn db_error(error: sqlx::Error) -> ApiError {
     ApiError::internal(format!("db: {error}"))
 }
 
-async fn load_overrides(state: &AppState) -> ApiResult<HashMap<String, bool>> {
+pub(crate) async fn load_overrides(state: &AppState) -> ApiResult<HashMap<String, bool>> {
     let rows: Vec<(String, bool)> =
         sqlx::query_as("SELECT upstream, enabled FROM upstream_admin_state")
             .fetch_all(&state.pool)

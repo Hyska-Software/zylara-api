@@ -15,6 +15,7 @@ pub mod admin;
 pub mod api_keys;
 pub mod audit;
 pub mod auth;
+pub mod background;
 pub mod billing;
 pub mod client_ip;
 pub mod config;
@@ -30,6 +31,7 @@ pub mod models;
 pub mod monitoring;
 pub mod rate_limit;
 pub mod state;
+pub mod upstream_keys;
 pub mod usage;
 pub mod web;
 

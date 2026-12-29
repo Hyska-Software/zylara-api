@@ -22,7 +22,7 @@ use crate::credits::holds::{
 use crate::credits::quota::load_wallet_snapshot;
 use crate::error::{ApiError, ApiResult};
 use crate::inference::upstream::{
-    apply_request_plan, build_upstream_url, is_stream, target_for, UpstreamTarget,
+    apply_request_plan, build_upstream_url, is_stream, targets_for, UpstreamTarget,
 };
 use crate::inference::usage_parse::{
     estimate_input_tokens, fallback_usage, min_output_tokens, requested_max_output,
@@ -33,9 +33,11 @@ use crate::models::{
     MAX_COST_MICRO_USD,
 };
 use crate::state::AppState;
+use crate::upstream_keys::{parse_retry_after, KeyFailure, MAX_KEY_ATTEMPTS_PER_REQUEST};
 
 const UPSTREAM_HEADERS_TIMEOUT_SECS: u64 = 120;
 const MAX_UPSTREAM_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_UPSTREAM_ERROR_BYTES: usize = 64 * 1024;
 
 pub struct ProxyRequest {
     /// Request id gerado pelo middleware HTTP (reaproveitado no billing/uso).
@@ -482,8 +484,15 @@ async fn proxy_inner(
             ),
         ));
     }
-    let target = target_for(state, model)?;
-    crate::logging::record_inference(&target.id, &model.public_id);
+    let targets = targets_for(state, model).await?;
+    let first_target = targets.first().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "model_unavailable",
+            "Upstream do modelo está sem credencial no servidor.",
+        )
+    })?;
+    crate::logging::record_inference(&model.upstream, &model.public_id);
 
     let snapshot = load_wallet_snapshot(&state.pool, api_auth.user_id)
         .await
@@ -539,7 +548,7 @@ async fn proxy_inner(
     let stream = is_stream(protocol, &body, request.google_action.as_deref());
     apply_request_plan(protocol, &mut body, &model.upstream_model, &plan, stream);
     let url = match build_upstream_url(
-        &target,
+        first_target,
         protocol,
         &model.upstream_model,
         request.google_action.as_deref(),
@@ -555,57 +564,111 @@ async fn proxy_inner(
     } else {
         "application/json"
     };
-    let request_builder = auth_request(
-        state
-            .http
-            .post(&url)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ACCEPT, accept)
-            .json(&body),
-        &target,
-    );
-    let upstream_response = match tokio::time::timeout(
-        Duration::from_secs(UPSTREAM_HEADERS_TIMEOUT_SECS),
-        request_builder.send(),
-    )
-    .await
-    {
-        Ok(Ok(response)) => response,
-        Ok(Err(error)) => {
-            tracing::warn!(error = %error, request_id, "falha de rede no upstream");
-            let _ = release_hold(&state.pool, hold.id).await;
-            record_failure(&ctx, None, "upstream_unavailable").await;
-            return Err(ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "upstream_unavailable",
-                "Não foi possível contatar o provedor upstream.",
-            ));
-        }
-        Err(_) => {
-            let _ = release_hold(&state.pool, hold.id).await;
-            record_failure(&ctx, None, "upstream_unavailable").await;
-            return Err(ApiError::new(
-                StatusCode::GATEWAY_TIMEOUT,
-                "upstream_unavailable",
-                "O provedor upstream não respondeu a tempo.",
-            ));
-        }
-    };
+    let max_attempts = targets.len().min(MAX_KEY_ATTEMPTS_PER_REQUEST).max(1);
+    let upstream_response = 'requests: {
+        let mut last_error: Option<ApiError> = None;
+        for (attempt_index, target) in targets.iter().take(max_attempts).enumerate() {
+            let request_builder = auth_request(
+                state
+                    .http
+                    .post(&url)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, accept)
+                    .json(&body),
+                target,
+            );
+            let upstream_response = match tokio::time::timeout(
+                Duration::from_secs(UPSTREAM_HEADERS_TIMEOUT_SECS),
+                request_builder.send(),
+            )
+            .await
+            {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => {
+                    tracing::warn!(error = %error, request_id, "falha de rede no upstream");
+                    let _ = release_hold(&state.pool, hold.id).await;
+                    record_failure(&ctx, None, "upstream_unavailable").await;
+                    return Err(ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream_unavailable",
+                        "Não foi possível contatar o provedor upstream.",
+                    ));
+                }
+                Err(_) => {
+                    let _ = release_hold(&state.pool, hold.id).await;
+                    record_failure(&ctx, None, "upstream_unavailable").await;
+                    return Err(ApiError::new(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "upstream_unavailable",
+                        "O provedor upstream não respondeu a tempo.",
+                    ));
+                }
+            };
 
-    let upstream_status = upstream_response.status();
-    if !upstream_status.is_success() {
-        let text = upstream_response.text().await.unwrap_or_default();
-        let error = map_upstream_error(upstream_status, &text);
+            let upstream_status = upstream_response.status();
+            if upstream_status.is_success() {
+                state.provider_keys.note_success(state, target.key_id).await;
+                break 'requests upstream_response;
+            }
+
+            let retry_after_secs = parse_retry_after(
+                upstream_response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()),
+            );
+            let text =
+                crate::models::read_limited_text(upstream_response, MAX_UPSTREAM_ERROR_BYTES)
+                    .await
+                    .unwrap_or_default();
+            let error = map_upstream_error(upstream_status, &text);
+            if let Some(failure) =
+                KeyFailure::from_status(upstream_status.as_u16(), retry_after_secs)
+            {
+                state
+                    .provider_keys
+                    .note_failure(state, target.key_id, failure)
+                    .await;
+                if attempt_index + 1 < max_attempts {
+                    tracing::warn!(
+                        request_id,
+                        upstream = %target.id,
+                        status = upstream_status.as_u16(),
+                        attempt = attempt_index + 1,
+                        "chave do provedor rejeitada; tentando a próxima"
+                    );
+                    last_error = Some(error);
+                    continue;
+                }
+                let _ = release_hold(&state.pool, hold.id).await;
+                record_failure(&ctx, Some(upstream_status.as_u16() as i32), &error.code).await;
+                tracing::warn!(
+                    request_id,
+                    upstream = %target.id,
+                    status = upstream_status.as_u16(),
+                    attempts = attempt_index + 1,
+                    "upstream recusou a requisição em todas as tentativas de chave"
+                );
+                return Err(error);
+            }
+
+            let _ = release_hold(&state.pool, hold.id).await;
+            record_failure(&ctx, Some(upstream_status.as_u16() as i32), &error.code).await;
+            tracing::warn!(
+                request_id,
+                upstream = %target.id,
+                status = upstream_status.as_u16(),
+                "upstream recusou a requisição"
+            );
+            return Err(error);
+        }
         let _ = release_hold(&state.pool, hold.id).await;
-        record_failure(&ctx, Some(upstream_status.as_u16() as i32), &error.code).await;
-        tracing::warn!(
-            request_id,
-            upstream = %target.id,
-            status = upstream_status.as_u16(),
-            "upstream recusou a requisição"
-        );
+        let error = last_error.unwrap_or_else(|| {
+            map_upstream_error(StatusCode::BAD_GATEWAY, "sem chave de provedor disponível")
+        });
+        record_failure(&ctx, None, &error.code).await;
         return Err(error);
-    }
+    };
 
     let upstream_content_type = upstream_response
         .headers()

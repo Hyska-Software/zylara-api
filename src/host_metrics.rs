@@ -488,10 +488,10 @@ pub async fn collect_once(state: &AppState) -> anyhow::Result<bool> {
 }
 
 /// Background loop started by the server when `HOST_METRICS_URL` is set.
-pub fn spawn_host_metrics_loop(state: AppState) {
+pub fn spawn_host_metrics_loop(state: AppState) -> tokio::task::JoinHandle<()> {
     if state.config.host_metrics_url.is_none() {
         tracing::info!("coleta de métricas do host/VPS desativada (HOST_METRICS_URL vazio)");
-        return;
+        return tokio::spawn(async {});
     }
     tokio::spawn(async move {
         let secs = state.config.host_metrics_interval_secs.clamp(10, 3600) as u64;
@@ -503,7 +503,7 @@ pub fn spawn_host_metrics_loop(state: AppState) {
                 tracing::warn!("falha ao coletar métricas do host/VPS");
             }
         }
-    });
+    })
 }
 
 pub async fn cleanup(pool: &PgPool, retention_days: i64) -> anyhow::Result<u64> {

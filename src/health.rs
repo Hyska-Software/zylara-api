@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 
-use crate::state::{AppState, DB_POOL_MAX_CONNECTIONS};
+use crate::state::AppState;
 
 pub const SERVICE_NAME: &str = "zylara-api";
 const HEALTH_CACHE_TTL: Duration = Duration::from_secs(2);
@@ -241,14 +241,19 @@ pub async fn healthz(State(state): State<AppState>) -> Response {
 
 pub(crate) async fn compute_health(state: &AppState) -> (StatusCode, Value) {
     let now = Utc::now();
-    let snapshot =
-        match tokio::time::timeout(HEALTH_DB_TIMEOUT, collect_db_checks(&state.pool, now)).await {
-            Ok(snapshot) => snapshot,
-            Err(_) => {
-                tracing::warn!("healthcheck do banco excedeu o tempo limite");
-                unavailable_snapshot(Some(&state.pool))
-            }
-        };
+    let pool_max = state.config.db_pool_max_connections;
+    let snapshot = match tokio::time::timeout(
+        HEALTH_DB_TIMEOUT,
+        collect_db_checks(&state.pool, now, pool_max),
+    )
+    .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            tracing::warn!("healthcheck do banco excedeu o tempo limite");
+            unavailable_snapshot(Some(&state.pool), pool_max)
+        }
+    };
     let cleanup = cleanup_health(&state.health, now);
     let inference = InferenceHealth {
         status: "ok",
@@ -286,11 +291,11 @@ pub(crate) async fn compute_health(state: &AppState) -> (StatusCode, Value) {
     (http_status, body)
 }
 
-fn pool_health(pool: &PgPool) -> PoolHealth {
+fn pool_health(pool: &PgPool, max: u32) -> PoolHealth {
     PoolHealth {
         size: pool.size(),
         idle: pool.num_idle(),
-        max: DB_POOL_MAX_CONNECTIONS,
+        max,
     }
 }
 
@@ -307,12 +312,14 @@ fn unavailable_job() -> SyncJobHealth {
     }
 }
 
-fn unavailable_snapshot(pool: Option<&PgPool>) -> DbSnapshot {
-    let pool_health = pool.map(pool_health).unwrap_or(PoolHealth {
-        size: 0,
-        idle: 0,
-        max: DB_POOL_MAX_CONNECTIONS,
-    });
+fn unavailable_snapshot(pool: Option<&PgPool>, max_connections: u32) -> DbSnapshot {
+    let pool_health = pool
+        .map(|pool| pool_health(pool, max_connections))
+        .unwrap_or(PoolHealth {
+            size: 0,
+            idle: 0,
+            max: max_connections,
+        });
     DbSnapshot {
         database: DatabaseHealth {
             status: "unavailable",
@@ -335,7 +342,7 @@ fn unavailable_snapshot(pool: Option<&PgPool>) -> DbSnapshot {
     }
 }
 
-async fn collect_db_checks(pool: &PgPool, now: DateTime<Utc>) -> DbSnapshot {
+async fn collect_db_checks(pool: &PgPool, now: DateTime<Utc>, pool_max: u32) -> DbSnapshot {
     let started = Instant::now();
     if sqlx::query_scalar::<_, i32>("SELECT 1")
         .fetch_one(pool)
@@ -347,15 +354,15 @@ async fn collect_db_checks(pool: &PgPool, now: DateTime<Utc>) -> DbSnapshot {
             database: DatabaseHealth {
                 status: "unavailable",
                 latency_ms: elapsed_ms(started),
-                pool: pool_health(pool),
+                pool: pool_health(pool, pool_max),
             },
-            ..unavailable_snapshot(Some(pool))
+            ..unavailable_snapshot(Some(pool), pool_max)
         };
     }
     let database = DatabaseHealth {
         status: "ok",
         latency_ms: elapsed_ms(started),
-        pool: pool_health(pool),
+        pool: pool_health(pool, pool_max),
     };
 
     let expected = latest_embedded_migration();

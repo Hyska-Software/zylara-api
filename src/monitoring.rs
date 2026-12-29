@@ -536,7 +536,7 @@ pub async fn evaluate_once(state: &AppState) -> anyhow::Result<EvaluationReport>
 
 /// Background loop started by the server: evaluate immediately, then every
 /// `MONITORING_EVAL_INTERVAL_SECS`.
-pub fn spawn_monitoring_loop(state: AppState) {
+pub fn spawn_monitoring_loop(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let secs = state.config.monitoring_eval_interval_secs.clamp(15, 3600) as u64;
         let mut interval = tokio::time::interval(Duration::from_secs(secs));
@@ -547,7 +547,7 @@ pub fn spawn_monitoring_loop(state: AppState) {
                 tracing::warn!(error = %error, "falha no ciclo de monitoramento");
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]
