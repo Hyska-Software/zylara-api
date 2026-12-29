@@ -502,7 +502,7 @@ impl Config {
         let monitoring_alert_webhook_url =
             parse_monitoring_webhook_url(env_non_empty("MONITORING_ALERT_WEBHOOK_URL"))?;
         let host_metrics_url = parse_host_metrics_url(env_non_empty("HOST_METRICS_URL"))?;
-        let host_metrics_interval_secs = env_i64("HOST_METRICS_INTERVAL_SECS", 30);
+        let host_metrics_interval_secs = env_i64("HOST_METRICS_INTERVAL_SECS", 10);
         let host_metrics_retention_days = env_i64("HOST_METRICS_RETENTION_DAYS", 30);
 
         let active_key_id_env = env_non_empty("DATA_ENCRYPTION_ACTIVE_KEY_ID");
@@ -921,7 +921,7 @@ impl Config {
             monitoring_alert_emails: Vec::new(),
             monitoring_alert_webhook_url: None,
             host_metrics_url: None,
-            host_metrics_interval_secs: 30,
+            host_metrics_interval_secs: 10,
             host_metrics_retention_days: 30,
             price_max_change_factor: 5.0,
             trusted_proxy_cidrs: Vec::new(),
@@ -1125,13 +1125,13 @@ api_key_env = "A"
             Vec::new(),
             HashMap::new(),
         );
-        assert_eq!(host_config.host_metrics_interval_secs, 30);
+        assert_eq!(host_config.host_metrics_interval_secs, 10);
         assert_eq!(host_config.host_metrics_retention_days, 30);
         assert!(host_config.host_metrics_url.is_none());
         assert!(host_config.validate_monitoring().is_ok());
         host_config.host_metrics_interval_secs = 5;
         assert!(host_config.validate_monitoring().is_err());
-        host_config.host_metrics_interval_secs = 30;
+        host_config.host_metrics_interval_secs = 10;
         host_config.host_metrics_retention_days = 0;
         assert!(host_config.validate_monitoring().is_err());
         assert_eq!(
