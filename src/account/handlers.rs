@@ -18,9 +18,9 @@ use crate::auth::session::{
 use crate::auth::tokens::generate_api_key;
 use crate::auth::{require_account_read, require_account_write};
 use crate::credits::ledger::list_ledger;
-use crate::credits::quota::{load_wallet_snapshot, update_limits};
+use crate::credits::pricing::MAX_LIMIT_CREDIT_MICROS;
+use crate::credits::quota::{load_wallet_snapshot_for_scope, update_limits};
 use crate::error::{ApiError, ApiResult};
-use crate::models::{MAX_LIMIT_MICRO_USD, MICRO_PER_USD};
 use crate::state::AppState;
 
 #[derive(Debug, Clone, Serialize)]
@@ -109,9 +109,11 @@ pub async fn load_profile(state: &AppState, user_id: Uuid) -> ApiResult<AccountP
 /// Builds the aggregate `overview` payload from the wallet snapshot.
 pub async fn build_overview(state: &AppState, user_id: Uuid) -> ApiResult<Value> {
     let profile = load_profile(state, user_id).await?;
-    let snapshot = load_wallet_snapshot(&state.pool, user_id)
+    let billing = crate::team::resolve_billing_context(&state.pool, &state.config, user_id).await?;
+    let snapshot = load_wallet_snapshot_for_scope(&state.pool, billing.scope())
         .await
         .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    let team = crate::team::team_overview_block(state, user_id).await?;
     let active_keys: (i64,) = sqlx::query_as(
         "SELECT COUNT(*)::BIGINT FROM api_keys
           WHERE user_id = $1 AND revoked_at IS NULL
@@ -121,26 +123,73 @@ pub async fn build_overview(state: &AppState, user_id: Uuid) -> ApiResult<Value>
     .fetch_one(&state.pool)
     .await
     .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    let subscription = if billing.is_active_member() {
+        None
+    } else {
+        load_subscription_summary(state, user_id).await?
+    };
+    let (monthly_limit, monthly_spent, monthly_held, monthly_remaining) =
+        if billing.is_active_member() {
+            (
+                snapshot.member_limit_credit_micros,
+                snapshot.member_spent_credit_micros,
+                snapshot.member_held_credit_micros,
+                snapshot.member_remaining_credit_micros,
+            )
+        } else {
+            (
+                snapshot.monthly_limit_credit_micros,
+                snapshot.monthly_spent_credit_micros,
+                snapshot.monthly_held_credit_micros,
+                snapshot.monthly_remaining_credit_micros,
+            )
+        };
     Ok(json!({
         "account": profile,
         "credits": {
-            "balanceMicros": snapshot.balance_micro_usd,
-            "heldMicros": snapshot.held_micro_usd,
-            "availableMicros": snapshot.available_micro_usd,
-            "currency": state.config.credit_currency,
+            "balanceMicroCredits": snapshot.balance_credit_micros,
+            "heldMicroCredits": snapshot.held_credit_micros,
+            "availableMicroCredits": snapshot.available_credit_micros,
             "lowBalance": snapshot.low_balance,
-            "lowBalanceThresholdMicros": snapshot.low_balance_threshold_micro_usd,
+            "lowBalanceThresholdMicroCredits": snapshot.low_balance_threshold_credit_micros,
+            "creditValueMicroUsd": state.config.credit_value_micro_usd,
         },
         "quota": {
-            "monthlyLimitMicros": snapshot.monthly_limit_micro_usd,
-            "monthlySpentMicros": snapshot.monthly_spent_micro_usd,
-            "monthlyHeldMicros": snapshot.monthly_held_micro_usd,
-            "monthlyRemainingMicros": snapshot.monthly_remaining_micro_usd,
+            "monthlyLimitMicroCredits": monthly_limit,
+            "monthlySpentMicroCredits": monthly_spent,
+            "monthlyHeldMicroCredits": monthly_held,
+            "monthlyRemainingMicroCredits": monthly_remaining,
             "periodStart": snapshot.period.start,
             "periodEnd": snapshot.period.end,
         },
+        "team": team,
+        "subscription": subscription,
         "apiKeyConfigured": active_keys.0 > 0,
         "billingConfigured": state.config.stripe_configured(),
+    }))
+}
+
+/// Latest open subscription summary for the account overview (no Stripe IDs).
+async fn load_subscription_summary(state: &AppState, user_id: Uuid) -> ApiResult<Option<Value>> {
+    let row = sqlx::query(
+        "SELECT plan_id, status, current_period_end, cancel_at_period_end
+           FROM subscriptions
+          WHERE user_id = $1
+            AND status NOT IN ('canceled', 'incomplete_expired', 'expired')
+          ORDER BY created_at DESC
+          LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    Ok(row.map(|row| {
+        json!({
+            "planId": row.get::<String, _>("plan_id"),
+            "status": row.get::<String, _>("status"),
+            "currentPeriodEnd": row.get::<Option<DateTime<Utc>>, _>("current_period_end"),
+            "cancelAtPeriodEnd": row.get::<bool, _>("cancel_at_period_end"),
+        })
     }))
 }
 
@@ -163,15 +212,15 @@ pub async fn overview(State(state): State<AppState>, headers: HeaderMap) -> ApiR
 #[serde(rename_all = "camelCase")]
 pub struct QuotaPatch {
     #[serde(default)]
-    pub monthly_limit_micros: Option<i64>,
+    pub monthly_limit_micro_credits: Option<i64>,
     #[serde(default)]
-    pub low_balance_threshold_micros: Option<i64>,
+    pub low_balance_threshold_micro_credits: Option<i64>,
 }
 
 pub(crate) fn validate_limit(name: &str, value: Option<i64>) -> ApiResult<Option<i64>> {
     match value {
         None => Ok(None),
-        Some(amount) if (0..=MAX_LIMIT_MICRO_USD).contains(&amount) => Ok(Some(amount)),
+        Some(amount) if (0..=MAX_LIMIT_CREDIT_MICROS).contains(&amount) => Ok(Some(amount)),
         Some(_) => Err(ApiError::bad_request(
             "invalid_quota",
             format!("{name} fora do intervalo permitido."),
@@ -211,11 +260,19 @@ pub async fn patch_quota(
     Json(patch): Json<QuotaPatch>,
 ) -> ApiResult<Json<Value>> {
     let auth = require_account_write(&state, &headers, "account:write").await?;
+    let billing = crate::team::resolve_billing_context(&state.pool, &state.config, auth.user_id).await?;
+    if billing.is_active_member() {
+        return Err(ApiError::forbidden(
+            "member_quota_managed",
+            "A cota mensal do membro é definida pelo owner do time.",
+        ));
+    }
     mutation_allowed(&state, auth.user_id, "quota").await?;
-    let monthly_limit = validate_limit("monthlyLimitMicros", patch.monthly_limit_micros)?;
+    let monthly_limit =
+        validate_limit("monthlyLimitMicroCredits", patch.monthly_limit_micro_credits)?;
     let low_balance = validate_limit(
-        "lowBalanceThresholdMicros",
-        patch.low_balance_threshold_micros,
+        "lowBalanceThresholdMicroCredits",
+        patch.low_balance_threshold_micro_credits,
     )?;
     update_limits(&state.pool, auth.user_id, monthly_limit, low_balance)
         .await
@@ -227,8 +284,8 @@ pub async fn patch_quota(
         None,
         None,
         json!({
-            "monthlyLimitMicros": monthly_limit,
-            "lowBalanceThresholdMicros": low_balance,
+            "monthlyLimitMicroCredits": monthly_limit,
+            "lowBalanceThresholdMicroCredits": low_balance,
         }),
     )
     .await;
@@ -483,11 +540,6 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
     Ok(response)
 }
 
-/// Converts a USD amount to micro-USD (helper for tests/docs).
-pub fn usd_to_micros(usd: f64) -> i64 {
-    (usd * MICRO_PER_USD as f64).round() as i64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,13 +548,11 @@ mod tests {
     fn quota_validation_bounds() {
         assert_eq!(validate_limit("x", None).unwrap(), None);
         assert_eq!(validate_limit("x", Some(0)).unwrap(), Some(0));
-        assert!(validate_limit("x", Some(MAX_LIMIT_MICRO_USD + 1)).is_err());
+        assert_eq!(
+            validate_limit("x", Some(MAX_LIMIT_CREDIT_MICROS)).unwrap(),
+            Some(MAX_LIMIT_CREDIT_MICROS)
+        );
+        assert!(validate_limit("x", Some(MAX_LIMIT_CREDIT_MICROS + 1)).is_err());
         assert!(validate_limit("x", Some(-1)).is_err());
-    }
-
-    #[test]
-    fn usd_helper_matches_micro_unit() {
-        assert_eq!(usd_to_micros(1.0), 1_000_000);
-        assert_eq!(usd_to_micros(12.345678), 12_345_678);
     }
 }

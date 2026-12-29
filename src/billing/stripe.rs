@@ -34,15 +34,25 @@ impl std::fmt::Debug for StripeClient {
 }
 
 #[derive(Debug, Clone)]
+pub enum CheckoutKind {
+    /// One-time credit pack (`mode=payment`).
+    Pack { pack_id: String, purchase_id: String },
+    /// Monthly credit plan (`mode=subscription`, interval month).
+    Subscription {
+        plan_id: String,
+        subscription_id: String,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct CheckoutSessionParams {
     pub customer_id: String,
     pub user_id: String,
-    pub pack_id: String,
-    pub purchase_id: String,
     pub product_name: String,
     pub amount_cents: i64,
     pub currency: String,
     pub idempotency_key: String,
+    pub kind: CheckoutKind,
 }
 
 #[derive(Debug, Clone)]
@@ -160,13 +170,34 @@ impl StripeClient {
         cancel_url: &str,
         automatic_tax: bool,
     ) -> Result<CheckoutSession> {
-        let metadata = [
-            ("user_id", params.user_id.as_str()),
-            ("pack_id", params.pack_id.as_str()),
-            ("purchase_id", params.purchase_id.as_str()),
-        ];
+        let (mode, metadata, metadata_prefix): (&str, Vec<(&str, &str)>, &str) = match &params.kind {
+            CheckoutKind::Pack {
+                pack_id,
+                purchase_id,
+            } => (
+                "payment",
+                vec![
+                    ("user_id", params.user_id.as_str()),
+                    ("pack_id", pack_id.as_str()),
+                    ("purchase_id", purchase_id.as_str()),
+                ],
+                "payment_intent_data",
+            ),
+            CheckoutKind::Subscription {
+                plan_id,
+                subscription_id,
+            } => (
+                "subscription",
+                vec![
+                    ("user_id", params.user_id.as_str()),
+                    ("plan_id", plan_id.as_str()),
+                    ("subscription_id", subscription_id.as_str()),
+                ],
+                "subscription_data",
+            ),
+        };
         let mut form: Vec<(String, String)> = vec![
-            ("mode".into(), "payment".into()),
+            ("mode".into(), mode.into()),
             ("customer".into(), params.customer_id.clone()),
             ("client_reference_id".into(), params.user_id.clone()),
             ("success_url".into(), success_url.to_string()),
@@ -190,10 +221,16 @@ impl StripeClient {
                 if automatic_tax { "true" } else { "false" }.into(),
             ),
         ];
+        if matches!(params.kind, CheckoutKind::Subscription { .. }) {
+            form.push((
+                "line_items[0][price_data][recurring][interval]".into(),
+                "month".into(),
+            ));
+        }
         for (key, value) in metadata {
             form.push((format!("metadata[{key}]"), value.into()));
             form.push((
-                format!("payment_intent_data[metadata][{key}]"),
+                format!("{metadata_prefix}[metadata][{key}]"),
                 value.into(),
             ));
         }

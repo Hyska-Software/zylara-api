@@ -56,6 +56,11 @@ pub enum SmtpSecurity {
     Tls,
 }
 
+/// One credit represents US$ 0.00093 of provider list cost (1,000 credits = US$ 0.93).
+pub const DEFAULT_CREDIT_VALUE_MICRO_USD: i64 = 930;
+/// Upper bound for one pack/plan grant, in whole credits.
+pub const MAX_CREDIT_PACK_CREDITS: i64 = 100_000_000;
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CreditPack {
@@ -64,14 +69,44 @@ pub struct CreditPack {
     #[serde(default)]
     pub description: String,
     pub amount_cents: i64,
-    pub credits_micro_usd: i64,
+    /// Whole credits granted by this pack.
+    pub credits: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreditPlan {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub amount_cents: i64,
+    /// Whole credits granted by each paid monthly invoice.
+    pub credits: i64,
+    #[serde(default = "default_credit_plan_interval")]
+    pub interval: String,
+    /// Total seats (owner included) for business plans; `None` is an individual plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_members: Option<i64>,
+}
+
+fn default_credit_plan_interval() -> String {
+    "month".to_string()
+}
+
+fn default_credit_value_micro_usd() -> i64 {
+    DEFAULT_CREDIT_VALUE_MICRO_USD
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreditPacksFile {
     pub currency: String,
+    #[serde(default = "default_credit_value_micro_usd")]
+    pub credit_value_micro_usd: i64,
     pub packs: Vec<CreditPack>,
+    #[serde(default)]
+    pub plans: Vec<CreditPlan>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -158,7 +193,10 @@ pub struct Config {
     pub sync_tz: Tz,
     pub hold_ttl_secs: i64,
     pub credit_currency: String,
+    /// Provider-cost value of one credit, in micro-USD (930 = US$ 0.00093).
+    pub credit_value_micro_usd: i64,
     pub credit_packs: Vec<CreditPack>,
+    pub credit_plans: Vec<CreditPlan>,
     pub upstreams: Vec<UpstreamConfig>,
     /// upstream API keys resolved from the environment (or tests) at startup.
     pub upstream_keys: HashMap<String, String>,
@@ -438,11 +476,15 @@ impl Config {
                 .map(|path| Path::new(&path).to_path_buf())
                 .as_deref(),
         )?;
-        let (credit_currency, credit_packs) = load_credit_packs(
+        let credit_catalog = load_credit_packs(
             env_non_empty("CREDIT_PACKS_PATH")
                 .map(|path| Path::new(&path).to_path_buf())
                 .as_deref(),
         )?;
+        let credit_currency = credit_catalog.currency;
+        let credit_value_micro_usd = credit_catalog.credit_value_micro_usd;
+        let credit_packs = credit_catalog.packs;
+        let credit_plans = credit_catalog.plans;
 
         let mut upstream_keys = HashMap::new();
         for upstream in &upstreams {
@@ -466,7 +508,7 @@ impl Config {
             &format!("{public_web_url}/billing?checkout=cancel"),
         );
         let stripe_portal_return_url =
-            env_or("STRIPE_PORTAL_RETURN_URL", &format!("{public_web_url}/"));
+            env_or("STRIPE_PORTAL_RETURN_URL", &format!("{public_web_url}/billing"));
         let catalog_sync_hour = env_hour("CATALOG_SYNC_HOUR", DEFAULT_CATALOG_SYNC_HOUR)?;
         let price_sync_hour = env_hour("PRICE_SYNC_HOUR", DEFAULT_PRICE_SYNC_HOUR)?;
         let sync_tz = parse_sync_timezone(&env_or("SYNC_TIMEZONE", DEFAULT_SYNC_TIMEZONE))?;
@@ -575,7 +617,9 @@ impl Config {
             sync_tz,
             hold_ttl_secs: env_i64("HOLD_TTL_SECS", 35 * 60),
             credit_currency,
+            credit_value_micro_usd,
             credit_packs,
+            credit_plans,
             upstreams,
             upstream_keys,
             inference_rpm: env_u32("INFERENCE_RPM", 120),
@@ -860,6 +904,10 @@ impl Config {
         self.credit_packs.iter().find(|pack| pack.id == id)
     }
 
+    pub fn plan(&self, id: &str) -> Option<&CreditPlan> {
+        self.credit_plans.iter().find(|plan| plan.id == id)
+    }
+
     /// Test-friendly constructor with explicit values.
     #[allow(clippy::too_many_arguments)]
     pub fn for_tests(
@@ -896,7 +944,7 @@ impl Config {
                 "{public_web_url}/billing?checkout=success&session_id={{CHECKOUT_SESSION_ID}}"
             ),
             stripe_cancel_url: format!("{public_web_url}/billing?checkout=cancel"),
-            stripe_portal_return_url: format!("{public_web_url}/"),
+            stripe_portal_return_url: format!("{public_web_url}/billing"),
             stripe_automatic_tax: false,
             models_dev_url: crate::models::models_dev::DEFAULT_MODELS_DEV_URL.to_string(),
             catalog_sync_hour: DEFAULT_CATALOG_SYNC_HOUR,
@@ -904,7 +952,9 @@ impl Config {
             sync_tz: chrono_tz::America::Sao_Paulo,
             hold_ttl_secs: 35 * 60,
             credit_currency: packs.currency,
+            credit_value_micro_usd: packs.credit_value_micro_usd,
             credit_packs: packs.packs,
+            credit_plans: packs.plans,
             upstreams,
             upstream_keys,
             inference_rpm: 600,
@@ -978,7 +1028,7 @@ pub fn load_upstreams(path: Option<&Path>) -> Result<Vec<UpstreamConfig>> {
     Ok(parsed.upstreams)
 }
 
-pub fn load_credit_packs(path: Option<&Path>) -> Result<(String, Vec<CreditPack>)> {
+pub fn load_credit_packs(path: Option<&Path>) -> Result<CreditPacksFile> {
     let raw = match path {
         Some(path) => std::fs::read_to_string(path)
             .with_context(|| format!("falha ao ler {}", path.display()))?,
@@ -987,21 +1037,61 @@ pub fn load_credit_packs(path: Option<&Path>) -> Result<(String, Vec<CreditPack>
     let parsed: CreditPacksFile =
         serde_json::from_str(&raw).context("config/credit_packs.json inválido")?;
     anyhow::ensure!(
+        parsed.currency.eq_ignore_ascii_case("usd"),
+        "moeda de créditos não suportada: {}",
+        parsed.currency
+    );
+    anyhow::ensure!(
+        parsed.credit_value_micro_usd > 0,
+        "creditValueMicroUsd inválido"
+    );
+    anyhow::ensure!(
         !parsed.packs.is_empty(),
         "nenhum pack de créditos configurado"
     );
+    anyhow::ensure!(!parsed.plans.is_empty(), "nenhum plano mensal configurado");
     let mut seen = std::collections::HashSet::new();
     for pack in &parsed.packs {
         anyhow::ensure!(!pack.id.trim().is_empty(), "pack sem id");
-        anyhow::ensure!(seen.insert(pack.id.clone()), "pack duplicado: {}", pack.id);
+        anyhow::ensure!(seen.insert(pack.id.clone()), "oferta duplicada: {}", pack.id);
         anyhow::ensure!(
             pack.amount_cents > 0,
             "pack com valor inválido: {}",
             pack.id
         );
-        anyhow::ensure!(pack.credits_micro_usd > 0, "pack sem créditos: {}", pack.id);
+        anyhow::ensure!(
+            (1..=MAX_CREDIT_PACK_CREDITS).contains(&pack.credits),
+            "pack com créditos inválidos: {}",
+            pack.id
+        );
     }
-    Ok((parsed.currency, parsed.packs))
+    for plan in &parsed.plans {
+        anyhow::ensure!(!plan.id.trim().is_empty(), "plano sem id");
+        anyhow::ensure!(seen.insert(plan.id.clone()), "oferta duplicada: {}", plan.id);
+        anyhow::ensure!(
+            plan.amount_cents > 0,
+            "plano com valor inválido: {}",
+            plan.id
+        );
+        anyhow::ensure!(
+            (1..=MAX_CREDIT_PACK_CREDITS).contains(&plan.credits),
+            "plano com créditos inválidos: {}",
+            plan.id
+        );
+        anyhow::ensure!(
+            plan.interval == "month",
+            "intervalo de plano não suportado: {}",
+            plan.id
+        );
+        if let Some(max_members) = plan.max_members {
+            anyhow::ensure!(
+                (2..=100).contains(&max_members),
+                "plano com maxMembers inválido: {}",
+                plan.id
+            );
+        }
+    }
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -1010,11 +1100,28 @@ mod tests {
 
     #[test]
     fn embedded_credit_packs_are_valid() {
-        let (currency, packs) = load_credit_packs(None).expect("embedded packs should parse");
-        assert_eq!(currency, "usd");
-        assert_eq!(packs.len(), 4);
-        assert_eq!(packs[0].amount_cents, 1000);
-        assert_eq!(packs[0].credits_micro_usd, 10_000_000);
+        let catalog = load_credit_packs(None).expect("embedded packs should parse");
+        assert_eq!(catalog.currency, "usd");
+        assert_eq!(catalog.credit_value_micro_usd, 930);
+        assert_eq!(catalog.packs.len(), 4);
+        assert_eq!(catalog.packs[0].amount_cents, 1000);
+        assert_eq!(catalog.packs[0].credits, 8_000);
+        assert_eq!(catalog.packs[1].credits, 20_500);
+        assert_eq!(catalog.packs[2].credits, 41_500);
+        assert_eq!(catalog.packs[3].credits, 83_000);
+        assert_eq!(catalog.plans.len(), 5);
+        assert_eq!(catalog.plans[0].id, "monthly-10");
+        assert_eq!(catalog.plans[0].credits, 8_000);
+        assert_eq!(catalog.plans[0].interval, "month");
+        assert_eq!(catalog.plans[0].max_members, None);
+        let business = catalog
+            .plans
+            .iter()
+            .find(|plan| plan.id == "business-149")
+            .expect("business plan");
+        assert_eq!(business.amount_cents, 14_900);
+        assert_eq!(business.credits, 120_000);
+        assert_eq!(business.max_members, Some(10));
     }
 
     #[test]

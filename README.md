@@ -3,8 +3,8 @@
 Serviço Rust (Axum + SQLx/Postgres) que dá suporte ao provedor nativo **ZylaraAI** do app Zylara:
 
 - contas (login com **Google OIDC** ou e-mail/senha), sessão web e **OAuth 2.0 PKCE** para o desktop;
-- API keys de inferência (`zyl_sk_…`), carteira de créditos em `micro-USD` (1 crédito = US$ 1,00), cota mensal e ledger append-only;
-- compra de créditos via **Stripe Checkout** com webhooks assinados e idempotentes (refund/dispute ajustam o saldo);
+- API keys de inferência (`zyl_sk_…`), carteira/cota de créditos em micro-créditos (1.000 créditos = US$ 0,93 de custo de provedor; `creditValueMicroUsd=930`), cota mensal e ledger append-only;
+- compra de créditos em pacotes avulsos ou planos mensais via **Stripe Checkout** com webhooks assinados e idempotentes (refund/dispute ajustam o saldo);
 - catálogo de modelos sincronizado a partir das **APIs oficiais** dos provedores (OpenAI, Anthropic, Google, DeepSeek e Moonshot);
 - gateway de inferência que fala os protocolos nativos (`openai-chat`, `openai-responses`, `anthropic`, `google`) sem tradução, com tee de uso e liquidação por preço de tabela em dólar;
 - **console administrativo privado** (`/v1/admin/*` e `/admin` no LuminaSite) com login por duas chaves (K1 + TOTP), sessão host-only, CSRF por sessão, lockout, reautenticação para ações críticas, auditoria append-only e gestão de usuários, créditos, API keys (metadados, status, expiração e limite de gasto; sem acesso ao segredo), modelos e provedores.
@@ -72,8 +72,8 @@ stripe listen --forward-to localhost:8080/webhooks/stripe
 # copie o whsec_... para STRIPE_WEBHOOK_SECRET no .env e reinicie a API
 ```
 
-3. Packs ficam em `config/credit_packs.json` (`amountCents` e `creditsMicroUsd`). O Checkout usa `mode=payment`, `automatic_tax` (configurável), `locale=auto` e customer do Stripe; para multi-país ative **Adaptive Pricing**, **Stripe Tax** e os métodos de pagamento desejados no Dashboard. Créditos sempre em USD (1:1 com o valor-base do pack).
-4. Eventos tratados: `checkout.session.completed` (só creditando `payment_status=paid`), `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `charge.refunded`, `charge.dispute.created`, `charge.dispute.closed`. Todos são deduplicados por `event_id` em `stripe_events` e idempotentes por chave de ledger.
+3. Ofertas ficam em `config/credit_packs.json` (`creditValueMicroUsd`, `packs` com `amountCents`/`credits`, `plans` mensais com `amountCents`/`credits`/`interval` e `maxMembers` opcional nos planos Business). Padrão: US$ 10 → 8.000 créditos, US$ 25 → 20.500, US$ 50 → 41.500, US$ 100 → 83.000 e **Business** US$ 149/mês → 120.000 créditos/mês para até 10 pessoas (`business-149`). Pacotes usam Checkout `mode=payment`; planos usam `mode=subscription` com preço recorrente mensal inline. `automatic_tax` é configurável e o customer é do Stripe; para multi-país ative **Adaptive Pricing**, **Stripe Tax** e os métodos de pagamento desejados no Dashboard. O preço em dólar dos pacotes já embute as taxas do Stripe e a margem do serviço; o uso consome créditos a 1.000 créditos = US$ 0,93 de custo de provedor.
+4. Eventos tratados: `checkout.session.completed` (pacote `payment`: credita só com `payment_status=paid`; assinatura `subscription`: só vincula e aguarda `invoice.paid`), `invoice.paid` (concede `subscription_grant`, idempotência por `stripe_invoice_hash` em `purchases` e ledger `purchase:<purchaseId>`; em plano Business também cria/atualiza o time do owner), `invoice.payment_failed`, `customer.subscription.updated|deleted`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `charge.refunded`, `charge.dispute.created`, `charge.dispute.closed`. Todos são deduplicados por `event_id` em `stripe_events` e idempotentes por chave de ledger; créditos de pacotes e planos não expiram. Times Business são gerenciados em `/v1/team*` e no console do LuminaSite (`/team`): o owner adiciona contas existentes e verificadas, define a cota mensal por membro e a allowlist de modelos; membros ativos usam o pool do owner enquanto a assinatura estiver ativa.
 
 ## Testes
 

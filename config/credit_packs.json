@@ -1,33 +1,77 @@
 {
   "currency": "usd",
+  "creditValueMicroUsd": 930,
   "packs": [
     {
       "id": "credits-10",
-      "name": "US$ 10 em créditos",
-      "description": "Créditos para usar os modelos do ZylaraAI.",
+      "name": "8,000 ZylaraAI credits",
+      "description": "Prepaid credit quota for ZylaraAI models. Credits do not expire.",
       "amountCents": 1000,
-      "creditsMicroUsd": 10000000
+      "credits": 8000
     },
     {
       "id": "credits-25",
-      "name": "US$ 25 em créditos",
-      "description": "Créditos para usar os modelos do ZylaraAI.",
+      "name": "20,500 ZylaraAI credits",
+      "description": "Prepaid credit quota for ZylaraAI models. Credits do not expire.",
       "amountCents": 2500,
-      "creditsMicroUsd": 25000000
+      "credits": 20500
     },
     {
       "id": "credits-50",
-      "name": "US$ 50 em créditos",
-      "description": "Créditos para usar os modelos do ZylaraAI.",
+      "name": "41,500 ZylaraAI credits",
+      "description": "Prepaid credit quota for ZylaraAI models. Credits do not expire.",
       "amountCents": 5000,
-      "creditsMicroUsd": 50000000
+      "credits": 41500
     },
     {
       "id": "credits-100",
-      "name": "US$ 100 em créditos",
-      "description": "Créditos para usar os modelos do ZylaraAI.",
+      "name": "83,000 ZylaraAI credits",
+      "description": "Prepaid credit quota for ZylaraAI models. Credits do not expire.",
       "amountCents": 10000,
-      "creditsMicroUsd": 100000000
+      "credits": 83000
+    }
+  ],
+  "plans": [
+    {
+      "id": "monthly-10",
+      "name": "8,000 ZylaraAI credits per month",
+      "description": "Monthly credit plan with automatic renewal. Credits do not expire.",
+      "amountCents": 1000,
+      "credits": 8000,
+      "interval": "month"
+    },
+    {
+      "id": "monthly-25",
+      "name": "20,500 ZylaraAI credits per month",
+      "description": "Monthly credit plan with automatic renewal. Credits do not expire.",
+      "amountCents": 2500,
+      "credits": 20500,
+      "interval": "month"
+    },
+    {
+      "id": "monthly-50",
+      "name": "41,500 ZylaraAI credits per month",
+      "description": "Monthly credit plan with automatic renewal. Credits do not expire.",
+      "amountCents": 5000,
+      "credits": 41500,
+      "interval": "month"
+    },
+    {
+      "id": "monthly-100",
+      "name": "83,000 ZylaraAI credits per month",
+      "description": "Monthly credit plan with automatic renewal. Credits do not expire.",
+      "amountCents": 10000,
+      "credits": 83000,
+      "interval": "month"
+    },
+    {
+      "id": "business-149",
+      "name": "Business — 120,000 ZylaraAI credits per month",
+      "description": "Shared credit pool for teams of up to 10 people, with model controls and per-member monthly limits.",
+      "amountCents": 14900,
+      "credits": 120000,
+      "interval": "month",
+      "maxMembers": 10
     }
   ]
 }

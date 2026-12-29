@@ -136,7 +136,7 @@ async fn evaluate_rules(state: &AppState, health: &Value) -> anyhow::Result<Vec<
 
     let holds = sqlx::query(
         "SELECT COUNT(*)::BIGINT AS stale_count,
-                COALESCE(SUM(amount_micro_usd), 0)::BIGINT AS stale_amount
+                COALESCE(SUM(amount_credits_micros), 0)::BIGINT AS stale_amount
            FROM credit_holds
           WHERE status = 'held'
             AND expires_at < now() - ($1::bigint * interval '1 minute')",
@@ -150,14 +150,14 @@ async fn evaluate_rules(state: &AppState, health: &Value) -> anyhow::Result<Vec<
 
     let mismatches: i64 = sqlx::query_scalar(
         "WITH latest AS (
-            SELECT DISTINCT ON (user_id) user_id, balance_after_micro_usd
+            SELECT DISTINCT ON (user_id) user_id, balance_after_credits_micros
               FROM credit_ledger
              ORDER BY user_id, id DESC
          )
          SELECT COUNT(*)::BIGINT
            FROM wallets w
            LEFT JOIN latest l ON l.user_id = w.user_id
-          WHERE w.balance_micro_usd <> COALESCE(l.balance_after_micro_usd, 0)",
+          WHERE w.balance_credits_micros <> COALESCE(l.balance_after_credits_micros, 0)",
     )
     .fetch_one(&state.pool)
     .await
@@ -233,7 +233,7 @@ async fn evaluate_rules(state: &AppState, health: &Value) -> anyhow::Result<Vec<
             firing: stale_holds > 0,
             metadata: json!({
                 "count": stale_holds,
-                "amountMicros": stale_hold_amount,
+                "amountMicroCredits": stale_hold_amount,
                 "olderThanMinutes": STALE_HOLD_AFTER_MIN,
             }),
         },

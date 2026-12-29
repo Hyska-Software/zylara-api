@@ -19,6 +19,16 @@ use crate::config::UpstreamConfig;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
+/// Owners/personal accounts see all usage billed to their wallet (including
+/// team members); active team members see only their own requests.
+async fn uses_member_scope(state: &AppState, user_id: Uuid) -> ApiResult<bool> {
+    Ok(
+        crate::team::resolve_billing_context(&state.pool, &state.config, user_id)
+            .await?
+            .is_active_member(),
+    )
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageQuery {
@@ -228,7 +238,7 @@ pub struct UsageItem {
     pub cache_read_tokens: i64,
     pub cache_write_tokens: i64,
     pub output_tokens: i64,
-    pub cost_micros: i64,
+    pub cost_micro_credits: i64,
     pub usage_estimated: bool,
     pub latency_ms: Option<i64>,
     pub ttft_ms: Option<i64>,
@@ -245,7 +255,7 @@ pub struct UsageTotals {
     pub cache_read_tokens: i64,
     pub cache_write_tokens: i64,
     pub output_tokens: i64,
-    pub cost_micros: i64,
+    pub cost_micro_credits: i64,
 }
 
 fn totals_from_row(row: &sqlx::postgres::PgRow) -> ApiResult<UsageTotals> {
@@ -268,8 +278,8 @@ fn totals_from_row(row: &sqlx::postgres::PgRow) -> ApiResult<UsageTotals> {
         output_tokens: row
             .try_get("output_tokens")
             .map_err(|error| ApiError::internal(format!("db: {error}")))?,
-        cost_micros: row
-            .try_get("cost_micro_usd")
+        cost_micro_credits: row
+            .try_get("cost_credits_micros")
             .map_err(|error| ApiError::internal(format!("db: {error}")))?,
     })
 }
@@ -291,15 +301,20 @@ pub async fn list_usage(
     let limit = query.limit.unwrap_or(30).clamp(1, 100);
     let cursor_time = cursor.as_ref().map(|cursor| cursor.created_at);
     let cursor_id = cursor.as_ref().map(|cursor| cursor.id);
-    let rows = sqlx::query(
+    let scope_column = if uses_member_scope(&state, auth.user_id).await? {
+        "u.user_id"
+    } else {
+        "u.billing_user_id"
+    };
+    let list_sql = format!(
         "SELECT u.id, u.request_id, u.model_id, u.upstream, u.protocol, u.status,
                 u.input_tokens, u.cache_read_tokens, u.cache_write_tokens, u.output_tokens,
-                u.cost_micro_usd, u.usage_estimated, u.latency_ms, u.ttft_ms, u.error_code, u.created_at,
+                u.cost_credits_micros, u.usage_estimated, u.latency_ms, u.ttft_ms, u.error_code, u.created_at,
                 u.api_key_id, k.name AS api_key_name, k.key_prefix AS api_key_prefix,
                 k.last_four AS api_key_last_four
            FROM usage_records u
            LEFT JOIN api_keys k ON k.id = u.api_key_id AND k.user_id = u.user_id
-          WHERE u.user_id = $1
+          WHERE {scope_column} = $1
             AND ($2::timestamptz IS NULL OR u.created_at >= $2)
             AND ($3::timestamptz IS NULL OR u.created_at < $3)
             AND ($4::text IS NULL OR u.model_id = $4)
@@ -308,21 +323,22 @@ pub async fn list_usage(
             AND ($7::uuid IS NULL OR u.api_key_id = $7)
             AND ($8::timestamptz IS NULL OR (u.created_at, u.id) < ($8::timestamptz, $9::uuid))
           ORDER BY u.created_at DESC, u.id DESC
-          LIMIT $10",
-    )
-    .bind(auth.user_id)
-    .bind(filters.from)
-    .bind(filters.to)
-    .bind(&filters.model)
-    .bind(&filters.provider)
-    .bind(&filters.status)
-    .bind(filters.api_key_id)
-    .bind(cursor_time)
-    .bind(cursor_id)
-    .bind(limit + 1)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+          LIMIT $10"
+    );
+    let rows = sqlx::query(&list_sql)
+        .bind(auth.user_id)
+        .bind(filters.from)
+        .bind(filters.to)
+        .bind(&filters.model)
+        .bind(&filters.provider)
+        .bind(&filters.status)
+        .bind(filters.api_key_id)
+        .bind(cursor_time)
+        .bind(cursor_id)
+        .bind(limit + 1)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|error| ApiError::internal(format!("db: {error}")))?;
     let mut items: Vec<UsageItem> = Vec::with_capacity(rows.len());
     for row in rows.iter().take(limit as usize) {
         items.push(UsageItem {
@@ -340,7 +356,7 @@ pub async fn list_usage(
             cache_read_tokens: row.get("cache_read_tokens"),
             cache_write_tokens: row.get("cache_write_tokens"),
             output_tokens: row.get("output_tokens"),
-            cost_micros: row.get("cost_micro_usd"),
+            cost_micro_credits: row.get("cost_credits_micros"),
             usage_estimated: row.get("usage_estimated"),
             latency_ms: row.get("latency_ms"),
             ttft_ms: row.get("ttft_ms"),
@@ -365,15 +381,21 @@ const TOTALS_SELECT: &str = "SELECT COUNT(*)::BIGINT AS requests,
         COALESCE(SUM(u.cache_read_tokens), 0)::BIGINT AS cache_read_tokens,
         COALESCE(SUM(u.cache_write_tokens), 0)::BIGINT AS cache_write_tokens,
         COALESCE(SUM(u.output_tokens), 0)::BIGINT AS output_tokens,
-        COALESCE(SUM(u.cost_micro_usd), 0)::BIGINT AS cost_micro_usd
+        COALESCE(SUM(u.cost_credits_micros), 0)::BIGINT AS cost_credits_micros
    FROM usage_records u";
 
 async fn fetch_usage_groups(
     pool: &sqlx::PgPool,
     user_id: Uuid,
+    member_scope: bool,
     filters: &Filters,
     key_expr: &str,
 ) -> ApiResult<Vec<Value>> {
+    let scope_column = if member_scope {
+        "u.user_id"
+    } else {
+        "u.billing_user_id"
+    };
     let groups_sql = format!(
         "SELECT {key_expr} AS key,
                 COUNT(*)::BIGINT AS requests,
@@ -382,9 +404,9 @@ async fn fetch_usage_groups(
                 COALESCE(SUM(u.cache_read_tokens), 0)::BIGINT AS cache_read_tokens,
                 COALESCE(SUM(u.cache_write_tokens), 0)::BIGINT AS cache_write_tokens,
                 COALESCE(SUM(u.output_tokens), 0)::BIGINT AS output_tokens,
-                COALESCE(SUM(u.cost_micro_usd), 0)::BIGINT AS cost_micro_usd
+                COALESCE(SUM(u.cost_credits_micros), 0)::BIGINT AS cost_credits_micros
            FROM usage_records u
-          WHERE u.user_id = $1
+          WHERE {scope_column} = $1
             AND ($2::timestamptz IS NULL OR u.created_at >= $2)
             AND ($3::timestamptz IS NULL OR u.created_at < $3)
             AND ($4::text IS NULL OR u.model_id = $4)
@@ -419,7 +441,7 @@ async fn fetch_usage_groups(
                 "cacheReadTokens": totals.cache_read_tokens,
                 "cacheWriteTokens": totals.cache_write_tokens,
                 "outputTokens": totals.output_tokens,
-                "costMicros": totals.cost_micros,
+                "costMicroCredits": totals.cost_micro_credits,
             }))
         })
         .collect::<ApiResult<Vec<Value>>>()
@@ -434,10 +456,16 @@ pub async fn usage_summary(
     let auth = require_account_read(&state, &headers, "usage:read").await?;
     let filters = parse_filters(&query)?;
     let group_by = parse_group_by(query.group_by.as_deref().unwrap_or(""))?;
+    let member_scope = uses_member_scope(&state, auth.user_id).await?;
+    let scope_column = if member_scope {
+        "u.user_id"
+    } else {
+        "u.billing_user_id"
+    };
 
     let totals_sql = format!(
         "{TOTALS_SELECT}
-          WHERE u.user_id = $1
+          WHERE {scope_column} = $1
             AND ($2::timestamptz IS NULL OR u.created_at >= $2)
             AND ($3::timestamptz IS NULL OR u.created_at < $3)
             AND ($4::text IS NULL OR u.model_id = $4)
@@ -460,7 +488,14 @@ pub async fn usage_summary(
 
     let groups = match group_by {
         Some(kind) => {
-            fetch_usage_groups(&state.pool, auth.user_id, &filters, kind.key_expression()).await?
+            fetch_usage_groups(
+                &state.pool,
+                auth.user_id,
+                member_scope,
+                &filters,
+                kind.key_expression(),
+            )
+            .await?
         }
         None => Vec::new(),
     };
@@ -511,18 +546,25 @@ pub async fn usage_facets(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     let auth = require_account_read(&state, &headers, "usage:read").await?;
+    let member_scope = uses_member_scope(&state, auth.user_id).await?;
+    let scope_column = if member_scope {
+        "user_id"
+    } else {
+        "billing_user_id"
+    };
 
-    let model_rows = sqlx::query(
+    let model_sql = format!(
         "SELECT model_id, COUNT(*)::BIGINT AS requests
            FROM usage_records
-          WHERE user_id = $1
+          WHERE {scope_column} = $1
           GROUP BY model_id
-          ORDER BY requests DESC, model_id ASC",
-    )
-    .bind(auth.user_id)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+          ORDER BY requests DESC, model_id ASC"
+    );
+    let model_rows = sqlx::query(&model_sql)
+        .bind(auth.user_id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|error| ApiError::internal(format!("db: {error}")))?;
     let models: Vec<Value> = model_rows
         .iter()
         .map(|row| {
@@ -532,23 +574,24 @@ pub async fn usage_facets(
         })
         .collect();
 
-    let provider_rows = sqlx::query(
+    let provider_sql = format!(
         "SELECT upstream, COUNT(*)::BIGINT AS requests
            FROM usage_records
-          WHERE user_id = $1
-          GROUP BY upstream",
-    )
-    .bind(auth.user_id)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+          WHERE {scope_column} = $1
+          GROUP BY upstream"
+    );
+    let provider_rows = sqlx::query(&provider_sql)
+        .bind(auth.user_id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|error| ApiError::internal(format!("db: {error}")))?;
     let provider_counts: HashMap<String, i64> = provider_rows
         .iter()
         .map(|row| (row.get("upstream"), row.get("requests")))
         .collect();
     let providers = provider_facets(&state.config.upstreams, &provider_counts);
 
-    let key_rows = sqlx::query(
+    let key_sql = if member_scope {
         "SELECT k.id, k.name, k.key_prefix, k.last_four,
                 (k.revoked_at IS NOT NULL) AS revoked
            FROM api_keys k
@@ -557,12 +600,22 @@ pub async fn usage_facets(
                 SELECT 1 FROM usage_records u
                  WHERE u.user_id = $1 AND u.api_key_id = k.id
             )
-          ORDER BY revoked ASC, k.name ASC, k.id ASC",
-    )
-    .bind(auth.user_id)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+          ORDER BY revoked ASC, k.name ASC, k.id ASC"
+    } else {
+        "SELECT k.id, k.name, k.key_prefix, k.last_four,
+                (k.revoked_at IS NOT NULL) AS revoked
+           FROM api_keys k
+          WHERE EXISTS (
+                SELECT 1 FROM usage_records u
+                 WHERE u.billing_user_id = $1 AND u.api_key_id = k.id
+            )
+          ORDER BY revoked ASC, k.name ASC, k.id ASC"
+    };
+    let key_rows = sqlx::query(key_sql)
+        .bind(auth.user_id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|error| ApiError::internal(format!("db: {error}")))?;
     let api_keys: Vec<Value> = key_rows
         .iter()
         .map(|row| {

@@ -69,15 +69,15 @@ impl ApiError {
         )
     }
 
-    pub fn insufficient_credits(required_micros: i64, available_micros: i64) -> Self {
+    pub fn insufficient_credits(required_micro_credits: i64, available_micro_credits: i64) -> Self {
         let mut error = Self::new(
             StatusCode::PAYMENT_REQUIRED,
             "insufficient_credits",
             "Créditos insuficientes para esta requisição.",
         );
         error.details = Some(json!({
-            "requiredMicros": required_micros,
-            "availableMicros": available_micros,
+            "requiredMicroCredits": required_micro_credits,
+            "availableMicroCredits": available_micro_credits,
         }));
         error
     }
@@ -86,7 +86,7 @@ impl ApiError {
         let mut error = Self::new(
             StatusCode::PAYMENT_REQUIRED,
             "quota_exceeded",
-            "Limite mensal de gasto atingido.",
+            "Limite mensal de uso em créditos atingido.",
         );
         error.details = Some(json!({ "resetAt": reset_at }));
         error

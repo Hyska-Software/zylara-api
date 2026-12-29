@@ -47,6 +47,23 @@ pub async fn delete_user_account_tx(
     .execute(&mut **tx)
     .await?;
     sqlx::query(
+        "DELETE FROM team_members
+          WHERE team_id IN (SELECT id FROM teams WHERE owner_user_id = $1)",
+    )
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE teams SET status = 'disabled', updated_at = now() WHERE owner_user_id = $1",
+    )
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("DELETE FROM team_members WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
         "UPDATE users
             SET status = 'deleted',
                 email = NULL, email_enc = NULL, email_hash = NULL, email_verified_at = NULL,

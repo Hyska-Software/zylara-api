@@ -24,21 +24,21 @@ use crate::admin::session::{
 use crate::admin::{normalize_reason, resolve_client_ip, user_agent};
 use crate::api_keys::{usage_limit_window, valid_usage_limit_period};
 use crate::error::{ApiError, ApiResult};
+use crate::credits::pricing::MAX_LIMIT_CREDIT_MICROS;
 use crate::logging::RequestId;
-use crate::models::MAX_LIMIT_MICRO_USD;
 use crate::state::AppState;
 
 const KEY_SELECT: &str = "SELECT k.id, k.user_id, k.name, k.key_prefix, k.last_four, k.scopes,
         k.created_at, k.last_used_at, k.expires_at, k.revoked_at,
         k.admin_disabled_at, k.admin_disabled_reason,
-        k.usage_limit_micro_usd, k.usage_limit_period,
+        k.usage_limit_credits_micros, k.usage_limit_period,
         u.status AS user_status, u.email_enc,
-        COALESCE(key_usage.spent, 0)::BIGINT AS usage_spent_micros,
+        COALESCE(key_usage.spent, 0)::BIGINT AS usage_spent_micro_credits,
         COALESCE(key_usage.requests, 0)::BIGINT AS usage_requests
    FROM api_keys k
    JOIN users u ON u.id = k.user_id
    LEFT JOIN LATERAL (
-       SELECT SUM(ur.cost_micro_usd) AS spent,
+       SELECT SUM(ur.cost_credits_micros) AS spent,
               COUNT(*) AS requests
          FROM usage_records ur
         WHERE ur.api_key_id = k.id
@@ -120,11 +120,12 @@ fn key_json(state: &AppState, row: &PgRow, now: DateTime<Utc>) -> Value {
     } else {
         "active"
     };
-    let usage_limit_micro_usd: Option<i64> = row.get("usage_limit_micro_usd");
-    let usage_spent_micros: i64 = row.get("usage_spent_micros");
-    let usage_remaining_micros =
-        usage_limit_micro_usd.map(|limit| limit.saturating_sub(usage_spent_micros).max(0));
-    let limit_exceeded = usage_limit_micro_usd.is_some_and(|limit| usage_spent_micros >= limit);
+    let usage_limit_credits_micros: Option<i64> = row.get("usage_limit_credits_micros");
+    let usage_spent_micro_credits: i64 = row.get("usage_spent_micro_credits");
+    let usage_remaining_micro_credits = usage_limit_credits_micros
+        .map(|limit| limit.saturating_sub(usage_spent_micro_credits).max(0));
+    let limit_exceeded =
+        usage_limit_credits_micros.is_some_and(|limit| usage_spent_micro_credits >= limit);
     json!({
         "id": id,
         "userId": user_id,
@@ -138,11 +139,11 @@ fn key_json(state: &AppState, row: &PgRow, now: DateTime<Utc>) -> Value {
         "effectiveActive": status == "active" && user_status == "active",
         "adminDisabledAt": admin_disabled_at,
         "adminDisabledReason": row.get::<Option<String>, _>("admin_disabled_reason"),
-        "usageLimitMicros": usage_limit_micro_usd,
+        "usageLimitMicroCredits": usage_limit_credits_micros,
         "usageLimitPeriod": row.get::<String, _>("usage_limit_period"),
-        "usageSpentMicros": usage_spent_micros,
+        "usageSpentMicroCredits": usage_spent_micro_credits,
         "usageRequests": row.get::<i64, _>("usage_requests"),
-        "usageRemainingMicros": usage_remaining_micros,
+        "usageRemainingMicroCredits": usage_remaining_micro_credits,
         "limitExceeded": limit_exceeded,
         "createdAt": row.get::<DateTime<Utc>, _>("created_at"),
         "lastUsedAt": row.get::<Option<DateTime<Utc>>, _>("last_used_at"),
@@ -305,7 +306,7 @@ async fn build_key_detail(state: &AppState, key_id: Uuid) -> ApiResult<Value> {
     };
     let key = key_json(state, &row, now);
     let usage = sqlx::query(
-        "SELECT COALESCE(SUM(cost_micro_usd), 0)::BIGINT AS spent,
+        "SELECT COALESCE(SUM(cost_credits_micros), 0)::BIGINT AS spent,
                 COUNT(*)::BIGINT AS requests,
                 COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
                 COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens
@@ -321,11 +322,11 @@ async fn build_key_detail(state: &AppState, key_id: Uuid) -> ApiResult<Value> {
     Ok(json!({
         "key": key,
         "usage": {
-            "currentPeriodMicros": key["usageSpentMicros"],
+            "currentPeriodMicroCredits": key["usageSpentMicroCredits"],
             "currentPeriodRequests": key["usageRequests"],
             "limitResetAt": reset_at,
             "last30d": {
-                "spentMicros": usage.get::<i64, _>("spent"),
+                "spentMicroCredits": usage.get::<i64, _>("spent"),
                 "requests": usage.get::<i64, _>("requests"),
                 "inputTokens": usage.get::<i64, _>("input_tokens"),
                 "outputTokens": usage.get::<i64, _>("output_tokens"),
@@ -382,7 +383,7 @@ pub struct UpdateApiKeyRequest {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub expires_at: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub usage_limit_micros: Option<Option<i64>>,
+    pub usage_limit_micro_credits: Option<Option<i64>>,
     #[serde(default)]
     pub usage_limit_period: Option<String>,
     #[serde(default)]
@@ -425,7 +426,7 @@ fn normalize_period(raw: &str) -> ApiResult<String> {
 }
 
 fn validate_usage_limit(value: i64) -> ApiResult<i64> {
-    if (0..=MAX_LIMIT_MICRO_USD).contains(&value) {
+    if (0..=MAX_LIMIT_CREDIT_MICROS).contains(&value) {
         Ok(value)
     } else {
         Err(ApiError::bad_request(
@@ -453,7 +454,7 @@ pub async fn update_api_key(
     let has_change = request.name.is_some()
         || request.enabled.is_some()
         || request.expires_at.is_some()
-        || request.usage_limit_micros.is_some()
+        || request.usage_limit_micro_credits.is_some()
         || request.usage_limit_period.is_some();
     if !has_change {
         return Err(ApiError::bad_request(
@@ -471,7 +472,7 @@ pub async fn update_api_key(
         Some(None) => Some(None),
         Some(Some(raw)) => Some(Some(parse_expiry(&raw)?)),
     };
-    let limit_patch = match request.usage_limit_micros {
+    let limit_patch = match request.usage_limit_micro_credits {
         None => None,
         Some(None) => Some(None),
         Some(Some(value)) => Some(Some(validate_usage_limit(value)?)),
@@ -487,7 +488,7 @@ pub async fn update_api_key(
     let mut tx = state.pool.begin().await.map_err(db_error)?;
     let row = sqlx::query(
         "SELECT user_id, name, expires_at, admin_disabled_at, admin_disabled_reason,
-                usage_limit_micro_usd, usage_limit_period, revoked_at
+                usage_limit_credits_micros, usage_limit_period, revoked_at
            FROM api_keys
           WHERE id = $1
           FOR UPDATE",
@@ -514,7 +515,7 @@ pub async fn update_api_key(
     let old_expires_at: Option<DateTime<Utc>> = row.get("expires_at");
     let old_disabled_at: Option<DateTime<Utc>> = row.get("admin_disabled_at");
     let old_disabled_reason: Option<String> = row.get("admin_disabled_reason");
-    let old_limit: Option<i64> = row.get("usage_limit_micro_usd");
+    let old_limit: Option<i64> = row.get("usage_limit_credits_micros");
     let old_period: String = row.get("usage_limit_period");
 
     let new_name = name_patch.unwrap_or(old_name);
@@ -543,7 +544,7 @@ pub async fn update_api_key(
                 expires_at = $3,
                 admin_disabled_at = $4,
                 admin_disabled_reason = $5,
-                usage_limit_micro_usd = $6,
+                usage_limit_credits_micros = $6,
                 usage_limit_period = $7
           WHERE id = $1",
     )
@@ -575,7 +576,7 @@ pub async fn update_api_key(
                 "name": new_name,
                 "enabled": new_disabled_at.is_none(),
                 "expiresAt": new_expires_at,
-                "usageLimitMicros": new_limit,
+                "usageLimitMicroCredits": new_limit,
                 "usageLimitPeriod": new_period,
                 "reason": reason,
             }),

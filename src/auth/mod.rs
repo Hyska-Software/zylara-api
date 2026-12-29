@@ -58,7 +58,7 @@ pub struct ApiKeyAuth {
     pub user_id: Uuid,
     pub api_key_id: Uuid,
     pub scopes: Vec<String>,
-    pub usage_limit_micro_usd: Option<i64>,
+    pub usage_limit_credits_micros: Option<i64>,
     pub usage_limit_period: String,
 }
 
@@ -282,7 +282,7 @@ pub async fn require_api_key(state: &AppState, headers: &HeaderMap) -> ApiResult
         String,
     )> = sqlx::query_as(
         "SELECT k.id, k.user_id, k.key_hash, k.scopes, u.status, k.admin_disabled_at,
-                k.usage_limit_micro_usd, k.usage_limit_period
+                k.usage_limit_credits_micros, k.usage_limit_period
            FROM api_keys k
            JOIN users u ON u.id = k.user_id
           WHERE k.key_prefix = $1
@@ -300,7 +300,7 @@ pub async fn require_api_key(state: &AppState, headers: &HeaderMap) -> ApiResult
         scopes,
         status,
         admin_disabled_at,
-        usage_limit_micro_usd,
+        usage_limit_credits_micros,
         usage_limit_period,
     ) = row.ok_or_else(|| {
         ApiError::unauthorized("invalid_api_key", "API key inválida ou revogada.")
@@ -332,7 +332,7 @@ pub async fn require_api_key(state: &AppState, headers: &HeaderMap) -> ApiResult
         user_id,
         api_key_id,
         scopes,
-        usage_limit_micro_usd,
+        usage_limit_credits_micros,
         usage_limit_period,
     })
 }

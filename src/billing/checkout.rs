@@ -1,4 +1,4 @@
-//! Checkout and billing portal orchestration.
+//! Checkout, billing portal and credit catalog orchestration.
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -10,7 +10,9 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::auth::{require_account_read, require_account_write, AccountAuth};
-use crate::billing::stripe::{CheckoutSessionParams, StripeClient};
+use crate::billing::stripe::{CheckoutKind, CheckoutSessionParams, StripeClient};
+use crate::config::{CreditPack, CreditPlan};
+use crate::credits::pricing::credits_to_micro_credits;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
@@ -68,10 +70,83 @@ async fn load_billing_account(state: &AppState, user_id: Uuid) -> ApiResult<Bill
     })
 }
 
-pub fn packs_json(state: &AppState) -> Value {
+async fn require_verified_account(state: &AppState, auth: &AccountAuth) -> ApiResult<BillingAccount> {
+    let account = load_billing_account(state, auth.user_id).await?;
+    if !account.email_verified {
+        return Err(ApiError::forbidden(
+            "email_unverified",
+            "Verifique seu e-mail antes de comprar créditos.",
+        ));
+    }
+    Ok(account)
+}
+
+fn stripe_or_unavailable(state: &AppState) -> ApiResult<StripeClient> {
+    StripeClient::new(&state.config).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "billing_unavailable",
+            "Pagamentos não estão configurados neste servidor.",
+        )
+    })
+}
+
+async fn ensure_stripe_customer(
+    state: &AppState,
+    user_id: Uuid,
+    account: &BillingAccount,
+    stripe: &StripeClient,
+) -> ApiResult<String> {
+    if let Some(customer_id) = account.stripe_customer_id.clone() {
+        return Ok(customer_id);
+    }
+    let created = stripe
+        .create_customer(&account.email, &user_id.to_string())
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "falha ao criar cliente Stripe");
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "billing_unavailable",
+                "Não foi possível iniciar o pagamento agora.",
+            )
+        })?;
+    let customer_enc = state
+        .config
+        .crypto
+        .encrypt_stripe_customer(user_id, &created)
+        .map_err(|error| ApiError::internal(format!("crypto: {error}")))?;
+    let customer_hash = state.config.crypto.stripe_customer_hash(&created);
+    sqlx::query(
+        "UPDATE users
+            SET stripe_customer_id_enc = $1,
+                stripe_customer_hash = $2,
+                updated_at = now()
+          WHERE id = $3",
+    )
+    .bind(&customer_enc)
+    .bind(&customer_hash)
+    .bind(user_id)
+    .execute(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    Ok(created)
+}
+
+fn billing_unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_GATEWAY,
+        "billing_unavailable",
+        "Não foi possível iniciar o pagamento agora. Tente novamente.",
+    )
+}
+
+pub fn catalog_json(state: &AppState) -> Value {
     json!({
         "currency": state.config.credit_currency,
+        "creditValueMicroUsd": state.config.credit_value_micro_usd,
         "packs": state.config.credit_packs,
+        "plans": state.config.credit_plans,
     })
 }
 
@@ -111,94 +186,45 @@ fn require_https_checkout_url(url: &str) -> ApiResult<()> {
     }
 }
 
-/// Creates (or reuses) the Stripe customer and returns a Checkout Session URL.
-/// The caller is the authenticated desktop app or the future site console.
+/// One-time credit pack checkout (`mode=payment`). The Stripe webhook is the
+/// only place that credits the wallet after payment confirmation.
 pub async fn create_checkout_session(
     state: &AppState,
     auth: &AccountAuth,
-    pack_id: &str,
+    pack: &CreditPack,
 ) -> ApiResult<Value> {
-    auth.require("account:write")?;
-    let pack = state
-        .config
-        .pack(pack_id)
-        .ok_or_else(|| ApiError::not_found("pack_not_found", "Pack de créditos não encontrado."))?;
-    let account = load_billing_account(state, auth.user_id).await?;
-    if !account.email_verified {
-        return Err(ApiError::forbidden(
-            "email_unverified",
-            "Verifique seu e-mail antes de comprar créditos.",
-        ));
-    }
-    let stripe = StripeClient::new(&state.config).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "billing_unavailable",
-            "Pagamentos não estão configurados neste servidor.",
-        )
-    })?;
-
-    let customer_id = match account.stripe_customer_id {
-        Some(customer_id) => customer_id,
-        None => {
-            let created = stripe
-                .create_customer(&account.email, &auth.user_id.to_string())
-                .await
-                .map_err(|error| {
-                    tracing::error!(error = %error, "falha ao criar cliente Stripe");
-                    ApiError::new(
-                        StatusCode::BAD_GATEWAY,
-                        "billing_unavailable",
-                        "Não foi possível iniciar o pagamento agora.",
-                    )
-                })?;
-            let customer_enc = state
-                .config
-                .crypto
-                .encrypt_stripe_customer(auth.user_id, &created)
-                .map_err(|error| ApiError::internal(format!("crypto: {error}")))?;
-            let customer_hash = state.config.crypto.stripe_customer_hash(&created);
-            sqlx::query(
-                "UPDATE users
-                    SET stripe_customer_id_enc = $1,
-                        stripe_customer_hash = $2,
-                        updated_at = now()
-                  WHERE id = $3",
-            )
-            .bind(&customer_enc)
-            .bind(&customer_hash)
-            .bind(auth.user_id)
-            .execute(&state.pool)
-            .await
-            .map_err(|error| ApiError::internal(format!("db: {error}")))?;
-            created
-        }
-    };
+    let account = require_verified_account(state, auth).await?;
+    let stripe = stripe_or_unavailable(state)?;
+    let customer_id = ensure_stripe_customer(state, auth.user_id, &account, &stripe).await?;
 
     let purchase_id = Uuid::new_v4();
+    let credits_micros = credits_to_micro_credits(pack.credits);
     sqlx::query(
-        "INSERT INTO purchases (id, user_id, pack_id, amount_cents, credits_micro_usd, currency, status)
-         VALUES ($1, $2, $3, $4, $5, $6, 'pending')",
+        "INSERT INTO purchases
+            (id, user_id, pack_id, amount_cents, credits_micros, currency, status, kind)
+         VALUES ($1, $2, $3, $4, $5, $6, 'pending', 'pack')",
     )
     .bind(purchase_id)
     .bind(auth.user_id)
     .bind(&pack.id)
     .bind(pack.amount_cents)
-    .bind(pack.credits_micro_usd)
+    .bind(credits_micros)
     .bind(&state.config.credit_currency)
     .execute(&state.pool)
     .await
     .map_err(|error| ApiError::internal(format!("db: {error}")))?;
 
     let params = CheckoutSessionParams {
-        customer_id: customer_id.clone(),
+        customer_id,
         user_id: auth.user_id.to_string(),
-        pack_id: pack.id.clone(),
-        purchase_id: purchase_id.to_string(),
         product_name: format!("ZylaraAI — {}", pack.name),
         amount_cents: pack.amount_cents,
         currency: state.config.credit_currency.clone(),
         idempotency_key: format!("checkout:{purchase_id}"),
+        kind: CheckoutKind::Pack {
+            pack_id: pack.id.clone(),
+            purchase_id: purchase_id.to_string(),
+        },
     };
     let session = match stripe
         .create_checkout_session(
@@ -218,20 +244,17 @@ pub async fn create_checkout_session(
             .bind(purchase_id)
             .execute(&state.pool)
             .await;
-            return Err(ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "billing_unavailable",
-                "Não foi possível iniciar o pagamento agora. Tente novamente.",
-            ));
+            return Err(billing_unavailable());
         }
     };
     if let Err(error) = require_https_checkout_url(&session.url) {
         tracing::error!(url = %session.url, "Stripe retornou URL de checkout não-HTTPS");
-        let _ =
-            sqlx::query("UPDATE purchases SET status = 'failed', updated_at = now() WHERE id = $1")
-                .bind(purchase_id)
-                .execute(&state.pool)
-                .await;
+        let _ = sqlx::query(
+            "UPDATE purchases SET status = 'failed', updated_at = now() WHERE id = $1",
+        )
+        .bind(purchase_id)
+        .execute(&state.pool)
+        .await;
         return Err(error);
     }
     let session_hash = state.config.crypto.stripe_session_hash(&session.id);
@@ -249,17 +272,117 @@ pub async fn create_checkout_session(
         "billing.checkout_created",
         None,
         None,
-        json!({ "packId": pack.id, "purchaseId": purchase_id }),
+        json!({ "packId": pack.id, "purchaseId": purchase_id, "credits": pack.credits }),
     )
     .await;
 
     Ok(json!({
+        "mode": "payment",
         "purchaseId": purchase_id,
         "sessionId": session.id,
         "url": session.url,
         "packId": pack.id,
         "amountCents": pack.amount_cents,
-        "creditsMicroUsd": pack.credits_micro_usd,
+        "credits": pack.credits,
+        "currency": state.config.credit_currency,
+    }))
+}
+
+/// Monthly credit plan checkout (`mode=subscription`). Credits are granted by
+/// the `invoice.paid` webhook; the browser return never credits anything.
+pub async fn create_subscription_checkout(
+    state: &AppState,
+    auth: &AccountAuth,
+    plan: &CreditPlan,
+) -> ApiResult<Value> {
+    let account = require_verified_account(state, auth).await?;
+    let stripe = stripe_or_unavailable(state)?;
+
+    // Abandoned pending checkouts stop blocking a new attempt after 30 minutes.
+    let _ = sqlx::query(
+        "UPDATE subscriptions
+            SET status = 'expired', updated_at = now()
+          WHERE user_id = $1 AND status = 'pending'
+            AND created_at < now() - interval '30 minutes'",
+    )
+    .bind(auth.user_id)
+    .execute(&state.pool)
+    .await;
+    let has_open: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM subscriptions
+          WHERE user_id = $1
+            AND status IN ('pending', 'active', 'trialing', 'past_due', 'unpaid', 'paused', 'incomplete')
+          LIMIT 1",
+    )
+    .bind(auth.user_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    if has_open.is_some() {
+        return Err(ApiError::conflict(
+            "subscription_exists",
+            "Você já tem uma assinatura ou pagamento de assinatura em andamento. Gerencie pelo portal de cobrança.",
+        ));
+    }
+
+    let customer_id = ensure_stripe_customer(state, auth.user_id, &account, &stripe).await?;
+    let subscription_id = Uuid::new_v4();
+    let params = CheckoutSessionParams {
+        customer_id,
+        user_id: auth.user_id.to_string(),
+        product_name: format!("ZylaraAI — {}", plan.name),
+        amount_cents: plan.amount_cents,
+        currency: state.config.credit_currency.clone(),
+        idempotency_key: format!("subscription-checkout:{subscription_id}"),
+        kind: CheckoutKind::Subscription {
+            plan_id: plan.id.clone(),
+            subscription_id: subscription_id.to_string(),
+        },
+    };
+    let session = stripe
+        .create_checkout_session(
+            &params,
+            &state.config.stripe_success_url,
+            &state.config.stripe_cancel_url,
+            state.config.stripe_automatic_tax,
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "falha ao criar sessão de assinatura Stripe");
+            billing_unavailable()
+        })?;
+    require_https_checkout_url(&session.url)?;
+
+    let session_hash = state.config.crypto.stripe_session_hash(&session.id);
+    sqlx::query(
+        "INSERT INTO subscriptions
+            (id, user_id, plan_id, status, stripe_checkout_session_hash)
+         VALUES ($1, $2, $3, 'pending', $4)",
+    )
+    .bind(subscription_id)
+    .bind(auth.user_id)
+    .bind(&plan.id)
+    .bind(&session_hash)
+    .execute(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    crate::audit::record(
+        state,
+        Some(auth.user_id),
+        "billing.subscription_checkout_created",
+        None,
+        None,
+        json!({ "planId": plan.id, "subscriptionId": subscription_id, "credits": plan.credits }),
+    )
+    .await;
+
+    Ok(json!({
+        "mode": "subscription",
+        "sessionId": session.id,
+        "url": session.url,
+        "planId": plan.id,
+        "amountCents": plan.amount_cents,
+        "credits": plan.credits,
         "currency": state.config.credit_currency,
     }))
 }
@@ -267,13 +390,7 @@ pub async fn create_checkout_session(
 pub async fn create_portal_session(state: &AppState, auth: &AccountAuth) -> ApiResult<Value> {
     auth.require("account:write")?;
     let account = load_billing_account(state, auth.user_id).await?;
-    let stripe = StripeClient::new(&state.config).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "billing_unavailable",
-            "Pagamentos não estão configurados neste servidor.",
-        )
-    })?;
+    let stripe = stripe_or_unavailable(state)?;
     let Some(customer_id) = account.stripe_customer_id else {
         return Err(ApiError::bad_request(
             "no_billing_customer",
@@ -304,20 +421,22 @@ pub async fn create_portal_session(state: &AppState, auth: &AccountAuth) -> ApiR
     Ok(json!({ "url": url }))
 }
 
-/// `GET /v1/billing/packs`.
-pub async fn packs(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+/// `GET /v1/billing/catalog` (and legacy `/v1/billing/packs`).
+pub async fn catalog(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let _auth = require_account_read(&state, &headers, "billing:read").await?;
-    Ok(Json(packs_json(&state)))
+    Ok(Json(catalog_json(&state)))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckoutRequest {
     #[serde(default)]
-    pub pack_id: String,
+    pub pack_id: Option<String>,
+    #[serde(default)]
+    pub plan_id: Option<String>,
 }
 
-/// `POST /v1/billing/checkout-sessions`.
+/// `POST /v1/billing/checkout-sessions` — exactly one of `packId` or `planId`.
 pub async fn checkout(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -325,15 +444,38 @@ pub async fn checkout(
 ) -> ApiResult<Json<Value>> {
     let auth = require_account_write(&state, &headers, "account:write").await?;
     billing_mutation_allowed(&state, auth.user_id, "billing-checkout").await?;
-    if request.pack_id.trim().is_empty() {
-        return Err(ApiError::bad_request(
-            "invalid_pack",
-            "Informe o pack de créditos.",
+    let billing =
+        crate::team::resolve_billing_context(&state.pool, &state.config, auth.user_id).await?;
+    if billing.is_active_member() {
+        return Err(ApiError::conflict(
+            "team_member_cannot_purchase",
+            "Você está usando o plano do time. Saia do time para comprar créditos ou assinar um plano próprio.",
         ));
     }
-    Ok(Json(
-        create_checkout_session(&state, &auth, request.pack_id.trim()).await?,
-    ))
+    let pack_id = request.pack_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
+    let plan_id = request.plan_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
+    match (pack_id, plan_id) {
+        (Some(pack_id), None) => {
+            let pack = state.config.pack(pack_id).ok_or_else(|| {
+                ApiError::not_found("pack_not_found", "Pacote de créditos não encontrado.")
+            })?;
+            Ok(Json(
+                create_checkout_session(&state, &auth, pack).await?,
+            ))
+        }
+        (None, Some(plan_id)) => {
+            let plan = state.config.plan(plan_id).ok_or_else(|| {
+                ApiError::not_found("plan_not_found", "Plano mensal não encontrado.")
+            })?;
+            Ok(Json(
+                create_subscription_checkout(&state, &auth, plan).await?,
+            ))
+        }
+        _ => Err(ApiError::bad_request(
+            "invalid_offer",
+            "Informe exatamente um pacote (packId) ou plano mensal (planId).",
+        )),
+    }
 }
 
 /// `POST /v1/billing/portal-sessions`.

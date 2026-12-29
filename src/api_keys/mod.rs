@@ -59,7 +59,7 @@ pub fn usage_limit_window(period: &str, now: DateTime<Utc>) -> Option<UsageLimit
     }
 }
 
-/// Returns `(spent_micro_usd, requests, reset_at)` for the key's current
+/// Returns `(spent_micro_credits, requests, reset_at)` for the key's current
 /// period. `reset_at` is `None` for a lifetime (`total`) limit.
 pub async fn load_usage_spent(
     pool: &PgPool,
@@ -73,7 +73,7 @@ pub async fn load_usage_spent(
         )));
     };
     let row: (i64, i64) = sqlx::query_as(
-        "SELECT COALESCE(SUM(cost_micro_usd), 0)::BIGINT,
+        "SELECT COALESCE(SUM(cost_credits_micros), 0)::BIGINT,
                 COUNT(*)::BIGINT
            FROM usage_records
           WHERE api_key_id = $1
@@ -92,7 +92,7 @@ pub async fn load_usage_spent(
 /// Limits are checked against settled usage before each request; the admin
 /// console uses the same calculation so operators see the live state.
 pub async fn enforce_usage_limit(pool: &PgPool, auth: &ApiKeyAuth) -> ApiResult<()> {
-    let Some(limit) = auth.usage_limit_micro_usd else {
+    let Some(limit) = auth.usage_limit_credits_micros else {
         return Ok(());
     };
     let period = auth.usage_limit_period.as_str();
@@ -106,8 +106,8 @@ pub async fn enforce_usage_limit(pool: &PgPool, auth: &ApiKeyAuth) -> ApiResult<
             "O limite de uso configurado para esta API key foi atingido.",
         )
         .with_details(json!({
-            "limitMicros": limit,
-            "spentMicros": spent,
+            "limitMicroCredits": limit,
+            "spentMicroCredits": spent,
             "period": period,
             "resetAt": reset_at,
         })));

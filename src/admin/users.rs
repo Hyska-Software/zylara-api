@@ -133,12 +133,12 @@ pub async fn list_users(
 
     let rows = sqlx::query(
         "SELECT u.id, u.email_enc, u.name_enc, u.status, u.email_verified_at, u.created_at,
-                COALESCE(w.balance_micro_usd, 0)::BIGINT AS balance_micros,
+                COALESCE(w.balance_credits_micros, 0)::BIGINT AS balance_micro_credits,
                 COALESCE((
-                    SELECT SUM(h.amount_micro_usd)
+                    SELECT SUM(h.amount_credits_micros)
                       FROM credit_holds h
-                     WHERE h.user_id = u.id AND h.status = 'held' AND h.expires_at > now()
-                ), 0)::BIGINT AS held_micros,
+                     WHERE h.billing_user_id = u.id AND h.status = 'held' AND h.expires_at > now()
+                ), 0)::BIGINT AS held_micro_credits,
                 (
                     SELECT COUNT(*)::BIGINT
                       FROM api_keys k
@@ -185,8 +185,8 @@ pub async fn list_users(
             } else {
                 decrypt_optional_name(&state, id, name_enc.as_deref())
             };
-            let balance: i64 = row.get("balance_micros");
-            let held: i64 = row.get("held_micros");
+            let balance: i64 = row.get("balance_micro_credits");
+            let held: i64 = row.get("held_micro_credits");
             json!({
                 "id": id,
                 "emailMasked": email_masked,
@@ -194,8 +194,8 @@ pub async fn list_users(
                 "status": status,
                 "emailVerified": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("email_verified_at").is_some(),
                 "createdAt": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
-                "balanceMicros": balance,
-                "availableMicros": balance.saturating_sub(held),
+                "balanceMicroCredits": balance,
+                "availableMicroCredits": balance.saturating_sub(held),
                 "activeApiKeys": row.get::<i64, _>("active_api_keys"),
             })
         })
@@ -333,7 +333,7 @@ async fn load_user_detail(state: &AppState, user_id: Uuid) -> ApiResult<Value> {
                 COUNT(*) FILTER (WHERE status <> 'completed')::BIGINT AS failed_requests,
                 COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
                 COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
-                COALESCE(SUM(cost_micro_usd), 0)::BIGINT AS cost_micros
+                COALESCE(SUM(cost_credits_micros), 0)::BIGINT AS cost_micro_credits
            FROM usage_records
           WHERE user_id = $1 AND created_at >= now() - interval '30 days'",
     )
@@ -359,18 +359,18 @@ async fn load_user_detail(state: &AppState, user_id: Uuid) -> ApiResult<Value> {
             "pendingEmailRequestedAt": row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("pending_email_requested_at"),
         },
         "credits": {
-            "balanceMicros": snapshot.balance_micro_usd,
-            "heldMicros": snapshot.held_micro_usd,
-            "availableMicros": snapshot.available_micro_usd,
-            "currency": state.config.credit_currency,
+            "balanceMicroCredits": snapshot.balance_credit_micros,
+            "heldMicroCredits": snapshot.held_credit_micros,
+            "availableMicroCredits": snapshot.available_credit_micros,
             "lowBalance": snapshot.low_balance,
-            "lowBalanceThresholdMicros": snapshot.low_balance_threshold_micro_usd,
+            "lowBalanceThresholdMicroCredits": snapshot.low_balance_threshold_credit_micros,
+            "creditValueMicroUsd": state.config.credit_value_micro_usd,
         },
         "quota": {
-            "monthlyLimitMicros": snapshot.monthly_limit_micro_usd,
-            "monthlySpentMicros": snapshot.monthly_spent_micro_usd,
-            "monthlyHeldMicros": snapshot.monthly_held_micro_usd,
-            "monthlyRemainingMicros": snapshot.monthly_remaining_micro_usd,
+            "monthlyLimitMicroCredits": snapshot.monthly_limit_credit_micros,
+            "monthlySpentMicroCredits": snapshot.monthly_spent_credit_micros,
+            "monthlyHeldMicroCredits": snapshot.monthly_held_credit_micros,
+            "monthlyRemainingMicroCredits": snapshot.monthly_remaining_credit_micros,
             "periodStart": snapshot.period.start,
             "periodEnd": snapshot.period.end,
         },
@@ -379,7 +379,7 @@ async fn load_user_detail(state: &AppState, user_id: Uuid) -> ApiResult<Value> {
             "failedRequests": usage.get::<i64, _>("failed_requests"),
             "inputTokens": usage.get::<i64, _>("input_tokens"),
             "outputTokens": usage.get::<i64, _>("output_tokens"),
-            "costMicros": usage.get::<i64, _>("cost_micros"),
+            "costMicroCredits": usage.get::<i64, _>("cost_micro_credits"),
         },
         "counts": {
             "activeSessions": active_sessions,

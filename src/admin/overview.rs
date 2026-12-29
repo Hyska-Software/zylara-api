@@ -50,19 +50,19 @@ pub async fn overview(State(state): State<AppState>, headers: HeaderMap) -> ApiR
     let credits = sqlx::query(
         "SELECT
             COALESCE((
-                SELECT SUM(w.balance_micro_usd)
+                SELECT SUM(w.balance_credits_micros)
                   FROM wallets w
                   JOIN users u ON u.id = w.user_id
                  WHERE u.status <> 'deleted'
             ), 0)::BIGINT AS total_balance,
             COALESCE((
-                SELECT SUM(h.amount_micro_usd)
+                SELECT SUM(h.amount_credits_micros)
                   FROM credit_holds h
-                  JOIN users u ON u.id = h.user_id
+                  JOIN users u ON u.id = h.billing_user_id
                  WHERE u.status <> 'deleted' AND h.status = 'held' AND h.expires_at > now()
             ), 0)::BIGINT AS total_held,
             COALESCE((
-                SELECT SUM(ur.cost_micro_usd)
+                SELECT SUM(ur.cost_credits_micros)
                   FROM usage_records ur
                   JOIN users u ON u.id = ur.user_id
                  WHERE u.status <> 'deleted' AND ur.created_at >= now() - interval '30 days'
@@ -188,10 +188,10 @@ pub async fn overview(State(state): State<AppState>, headers: HeaderMap) -> ApiR
             "new30d": users.get::<i64, _>("new_30d"),
         },
         "credits": {
-            "totalBalanceMicros": total_balance,
-            "totalHeldMicros": total_held,
-            "totalAvailableMicros": total_balance.saturating_sub(total_held),
-            "spent30dMicros": credits.get::<i64, _>("spent_30d"),
+            "totalBalanceMicroCredits": total_balance,
+            "totalHeldMicroCredits": total_held,
+            "totalAvailableMicroCredits": total_balance.saturating_sub(total_held),
+            "spent30dMicroCredits": credits.get::<i64, _>("spent_30d"),
         },
         "apiKeys": { "active": active_api_keys },
         "models": { "total": models_total, "effectiveEnabled": models_enabled },

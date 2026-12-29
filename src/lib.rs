@@ -31,6 +31,7 @@ pub mod models;
 pub mod monitoring;
 pub mod rate_limit;
 pub mod state;
+pub mod team;
 pub mod upstream_keys;
 pub mod usage;
 pub mod web;
@@ -257,7 +258,22 @@ fn api_routes() -> Router<AppState> {
             "/v1/account/usage/facets",
             get(usage::handlers::usage_facets),
         )
-        .route("/v1/billing/packs", get(billing::checkout::packs))
+        .route(
+            "/v1/team",
+            get(team::get_team).patch(team::update_team),
+        )
+        .route("/v1/team/members", post(team::add_member))
+        .route(
+            "/v1/team/members/{user_id}",
+            patch(team::update_member).delete(team::remove_member),
+        )
+        .route("/v1/team/leave", post(team::leave_team))
+        .route(
+            "/v1/team/models",
+            get(team::get_team_models).put(team::put_team_models),
+        )
+        .route("/v1/billing/catalog", get(billing::checkout::catalog))
+        .route("/v1/billing/packs", get(billing::checkout::catalog))
         .route(
             "/v1/billing/checkout-sessions",
             post(billing::checkout::checkout),

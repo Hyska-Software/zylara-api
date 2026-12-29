@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx::PgPool;
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use tokio_stream::wrappers::ReceiverStream;
@@ -19,7 +19,11 @@ use crate::auth::require_api_key;
 use crate::credits::holds::{
     open_hold, record_failed_usage, release_hold, settle_hold, HoldError, UsageRecordInput,
 };
-use crate::credits::quota::load_wallet_snapshot;
+use crate::credits::pricing::{
+    credit_micros_from_provider_micros_ceil, credit_micros_from_provider_micros_round,
+    provider_micros_from_credit_micros_floor,
+};
+use crate::credits::quota::load_wallet_snapshot_for_scope;
 use crate::error::{ApiError, ApiResult};
 use crate::inference::upstream::{
     apply_request_plan, build_upstream_url, is_stream, targets_for, UpstreamTarget,
@@ -86,7 +90,11 @@ pub async fn handle_proxy(
     response
 }
 
-fn map_plan_error(error: PlanError, snapshot: &crate::credits::quota::WalletSnapshot) -> ApiError {
+fn map_plan_error(
+    error: PlanError,
+    snapshot: &crate::credits::quota::WalletSnapshot,
+    credit_value_micro_usd: i64,
+) -> ApiError {
     match error {
         PlanError::InvalidPrice => ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -95,34 +103,59 @@ fn map_plan_error(error: PlanError, snapshot: &crate::credits::quota::WalletSnap
         ),
         PlanError::InsufficientCredits {
             required_micro_usd,
-            available_micro_usd,
+            available_micro_usd: _,
         } => {
-            let monthly_remaining = snapshot.monthly_remaining_micro_usd;
-            let quota_limited = snapshot.monthly_limit_micro_usd.is_some()
+            let required_credit_micros =
+                credit_micros_from_provider_micros_ceil(required_micro_usd, credit_value_micro_usd);
+            let member_remaining = snapshot.member_remaining_credit_micros;
+            let member_limited = snapshot.member_limit_credit_micros.is_some()
+                && member_remaining
+                    .map(|remaining| required_credit_micros > remaining.max(0))
+                    .unwrap_or(false)
+                && member_remaining
+                    .map(|remaining| remaining <= snapshot.available_credit_micros)
+                    .unwrap_or(false);
+            let monthly_remaining = snapshot.monthly_remaining_credit_micros;
+            let quota_limited = snapshot.monthly_limit_credit_micros.is_some()
                 && monthly_remaining
-                    .map(|remaining| required_micro_usd > remaining.max(0))
+                    .map(|remaining| required_credit_micros > remaining.max(0))
                     .unwrap_or(false)
                 && monthly_remaining
-                    .map(|remaining| remaining <= snapshot.available_micro_usd)
+                    .map(|remaining| remaining <= snapshot.available_credit_micros)
                     .unwrap_or(false);
-            if quota_limited {
+            if member_limited {
+                member_quota_exceeded(snapshot.period.next_reset())
+            } else if quota_limited {
                 ApiError::quota_exceeded(Some(snapshot.period.next_reset().to_rfc3339()))
             } else {
-                ApiError::insufficient_credits(required_micro_usd, available_micro_usd)
+                ApiError::insufficient_credits(
+                    required_credit_micros,
+                    snapshot.available_credit_micros.max(0),
+                )
             }
         }
     }
 }
 
-fn map_hold_error(error: HoldError, required: i64) -> ApiError {
+fn member_quota_exceeded(reset_at: chrono::DateTime<Utc>) -> ApiError {
+    ApiError::new(
+        StatusCode::PAYMENT_REQUIRED,
+        "member_quota_exceeded",
+        "A cota mensal deste membro no time foi atingida.",
+    )
+    .with_details(json!({ "resetAt": reset_at.to_rfc3339() }))
+}
+
+fn map_hold_error(error: HoldError, required_credit_micros: i64) -> ApiError {
     match error {
         HoldError::InsufficientCredits {
-            available_micro_usd,
+            available_credit_micros,
             ..
-        } => ApiError::insufficient_credits(required, available_micro_usd),
+        } => ApiError::insufficient_credits(required_credit_micros, available_credit_micros),
         HoldError::QuotaExceeded { reset_at } => {
             ApiError::quota_exceeded(Some(reset_at.to_rfc3339()))
         }
+        HoldError::MemberQuotaExceeded { reset_at } => member_quota_exceeded(reset_at),
         HoldError::Database(message) => ApiError::internal(format!("db: {message}")),
     }
 }
@@ -184,11 +217,13 @@ struct SettlementContext {
     pool: PgPool,
     hold_id: Uuid,
     user_id: Uuid,
+    billing_user_id: Uuid,
     api_key_id: Uuid,
     model_id: String,
     upstream: String,
     protocol: Protocol,
     cost: CostInfo,
+    credit_value_micro_usd: i64,
     request_id: String,
     input_estimate: u64,
     started_at: DateTime<Utc>,
@@ -196,10 +231,12 @@ struct SettlementContext {
     _permit: OwnedSemaphorePermit,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_usage_record(
     ctx: &SettlementContext,
     usage: TokenUsage,
     cost_micro_usd: i64,
+    cost_credit_micros: i64,
     price_snapshot: Option<Value>,
     usage_estimated: bool,
     status: &str,
@@ -210,6 +247,7 @@ fn build_usage_record(
     UsageRecordInput {
         request_id: ctx.request_id.clone(),
         user_id: ctx.user_id,
+        billing_user_id: ctx.billing_user_id,
         api_key_id: Some(ctx.api_key_id),
         upstream: ctx.upstream.clone(),
         model_id: ctx.model_id.clone(),
@@ -217,6 +255,7 @@ fn build_usage_record(
         status: status.to_string(),
         usage,
         cost_micro_usd,
+        cost_credit_micros,
         price_snapshot,
         usage_estimated,
         http_status,
@@ -235,6 +274,7 @@ fn log_inference_completion(
     ctx: &SettlementContext,
     usage: &TokenUsage,
     cost_micro_usd: i64,
+    cost_credit_micros: i64,
     usage_estimated: bool,
     status: &str,
     error_code: &str,
@@ -255,6 +295,7 @@ fn log_inference_completion(
             cache_write_tokens = usage.cache_write,
             output_tokens = usage.output,
             cost_micro_usd,
+            cost_credit_micros,
             usage_estimated,
             latency_ms,
             ttft_ms,
@@ -274,6 +315,7 @@ fn log_inference_completion(
             cache_write_tokens = usage.cache_write,
             output_tokens = usage.output,
             cost_micro_usd,
+            cost_credit_micros,
             usage_estimated,
             latency_ms,
             ttft_ms,
@@ -295,12 +337,17 @@ async fn finalize_hold(
     match quote_usage(&ctx.cost, &usage) {
         Ok(quote) => {
             let cost = quote.cost_micro_usd.min(MAX_COST_MICRO_USD);
+            let cost_credit_micros = credit_micros_from_provider_micros_round(
+                cost,
+                ctx.credit_value_micro_usd,
+            );
             let log_usage = usage.clone();
             let log_error_code = error_code.clone().unwrap_or_default();
             let record = build_usage_record(
                 ctx,
                 usage,
                 cost,
+                cost_credit_micros,
                 Some(quote.price_snapshot),
                 usage_estimated,
                 status,
@@ -308,12 +355,13 @@ async fn finalize_hold(
                 error_code,
                 ttft_ms,
             );
-            match settle_hold(&ctx.pool, ctx.hold_id, ctx.user_id, &record).await {
+            match settle_hold(&ctx.pool, ctx.hold_id, ctx.billing_user_id, &record).await {
                 Ok(_settlement) => {
                     log_inference_completion(
                         ctx,
                         &log_usage,
                         cost,
+                        cost_credit_micros,
                         usage_estimated,
                         status,
                         &log_error_code,
@@ -327,6 +375,7 @@ async fn finalize_hold(
                     log_inference_completion(
                         ctx,
                         &log_usage,
+                        0,
                         0,
                         usage_estimated,
                         "error",
@@ -343,6 +392,7 @@ async fn finalize_hold(
             log_inference_completion(
                 ctx,
                 &usage,
+                0,
                 0,
                 usage_estimated,
                 "error",
@@ -372,6 +422,7 @@ async fn record_failure(ctx: &SettlementContext, http_status: Option<i32>, error
         ctx,
         TokenUsage::default(),
         0,
+        0,
         None,
         false,
         "error",
@@ -395,6 +446,8 @@ async fn proxy_inner(
     let protocol = request.protocol;
 
     let api_auth = require_api_key(state, headers).await?;
+    let billing =
+        crate::team::resolve_billing_context(&state.pool, &state.config, api_auth.user_id).await?;
     crate::api_keys::enforce_usage_limit(&state.pool, &api_auth).await?;
     let allowed = crate::rate_limit::check_shared(
         &state.pool,
@@ -484,6 +537,14 @@ async fn proxy_inner(
             ),
         ));
     }
+    if let Some(allowed_models) = billing.allowed_models() {
+        if !allowed_models.iter().any(|id| id == &model.public_id) {
+            return Err(ApiError::forbidden(
+                "model_not_allowed",
+                "Este modelo não está ativado para o seu time.",
+            ));
+        }
+    }
     let targets = targets_for(state, model).await?;
     let first_target = targets.first().ok_or_else(|| {
         ApiError::new(
@@ -494,18 +555,30 @@ async fn proxy_inner(
     })?;
     crate::logging::record_inference(&model.upstream, &model.public_id);
 
-    let snapshot = load_wallet_snapshot(&state.pool, api_auth.user_id)
+    let snapshot = load_wallet_snapshot_for_scope(&state.pool, billing.scope())
         .await
         .map_err(|error| ApiError::internal(format!("db: {error}")))?;
+    if billing.is_active_member()
+        && snapshot
+            .member_limit_credit_micros
+            .is_some_and(|_| snapshot.member_remaining_credit_micros.unwrap_or(0) <= 0)
+    {
+        return Err(member_quota_exceeded(snapshot.period.next_reset()));
+    }
     if snapshot
-        .monthly_limit_micro_usd
-        .is_some_and(|_| snapshot.monthly_remaining_micro_usd.unwrap_or(0) <= 0)
+        .monthly_limit_credit_micros
+        .is_some_and(|_| snapshot.monthly_remaining_credit_micros.unwrap_or(0) <= 0)
     {
         return Err(ApiError::quota_exceeded(Some(
             snapshot.period.next_reset().to_rfc3339(),
         )));
     }
 
+    let credit_value_micro_usd = state.config.credit_value_micro_usd;
+    let spendable_provider_micro_usd = provider_micros_from_credit_micros_floor(
+        snapshot.spendable_credit_micros(),
+        credit_value_micro_usd,
+    );
     let input_estimate = estimate_input_tokens(&body);
     let min_output = min_output_tokens(protocol, &body);
     let requested_max = requested_max_output(protocol, &body);
@@ -515,29 +588,35 @@ async fn proxy_inner(
         input_estimate,
         requested_max,
         min_output,
-        snapshot.spendable_micro_usd(),
+        spendable_provider_micro_usd,
     )
-    .map_err(|error| map_plan_error(error, &snapshot))?;
+    .map_err(|error| map_plan_error(error, &snapshot, credit_value_micro_usd))?;
 
+    let hold_credit_micros = credit_micros_from_provider_micros_ceil(
+        plan.hold_micro_usd,
+        credit_value_micro_usd,
+    );
     let hold = open_hold(
         &state.pool,
-        api_auth.user_id,
+        billing.scope(),
         request_id,
-        plan.hold_micro_usd,
+        hold_credit_micros,
         Duration::from_secs(state.config.hold_ttl_secs.max(60) as u64),
     )
     .await
-    .map_err(|error| map_hold_error(error, plan.hold_micro_usd))?;
+    .map_err(|error| map_hold_error(error, hold_credit_micros))?;
 
     let ctx = SettlementContext {
         pool: state.pool.clone(),
         hold_id: hold.id,
         user_id: api_auth.user_id,
+        billing_user_id: billing.billing_user_id,
         api_key_id: api_auth.api_key_id,
         model_id: model.public_id.clone(),
         upstream: model.upstream.clone(),
         protocol,
         cost: model.cost.clone(),
+        credit_value_micro_usd,
         request_id: request_id.to_string(),
         input_estimate,
         started_at,

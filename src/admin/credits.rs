@@ -21,7 +21,6 @@ use crate::credits::ledger::{apply_admin_adjustment_tx, list_ledger, AdminAdjust
 use crate::credits::quota::{load_wallet_snapshot, update_limits};
 use crate::error::{ApiError, ApiResult};
 use crate::logging::RequestId;
-use crate::models::MAX_LIMIT_MICRO_USD;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize, Default)]
@@ -68,7 +67,7 @@ pub async fn list_user_ledger(
 #[serde(rename_all = "camelCase")]
 pub struct AdjustCreditsRequest {
     #[serde(default)]
-    pub amount_micros: i64,
+    pub amount_micro_credits: i64,
     #[serde(default)]
     pub reason: String,
     #[serde(default)]
@@ -85,12 +84,12 @@ fn valid_idempotency_key(raw: &str) -> bool {
 fn adjustment_error(error: AdminAdjustmentError) -> ApiError {
     match error {
         AdminAdjustmentError::InsufficientAvailable {
-            available_micro_usd,
+            available_credit_micros,
         } => ApiError::conflict(
             "insufficient_available_credits",
             "O débito deixaria o saldo disponível negativo.",
         )
-        .with_details(json!({ "availableMicros": available_micro_usd })),
+        .with_details(json!({ "availableMicroCredits": available_credit_micros })),
         AdminAdjustmentError::IdempotencyConflict => ApiError::conflict(
             "idempotency_conflict",
             "Esta chave de idempotência já foi usada para outro ajuste.",
@@ -112,11 +111,11 @@ pub async fn adjust_credits(
     require_recent_reauth(&state, &auth)?;
     admin_mutation_allowed(&state, auth.admin.id).await?;
 
-    let amount = request.amount_micros;
+    let amount = request.amount_micro_credits;
     if amount == 0
         || amount
             .checked_abs()
-            .map(|absolute| absolute > MAX_LIMIT_MICRO_USD)
+            .map(|absolute| absolute > crate::credits::pricing::MAX_LIMIT_CREDIT_MICROS)
             .unwrap_or(true)
     {
         return Err(ApiError::bad_request(
@@ -185,7 +184,7 @@ pub async fn adjust_credits(
                 ip: Some(&ip),
                 user_agent: ua,
                 metadata: json!({
-                    "amountMicros": amount,
+                    "amountMicroCredits": amount,
                     "reason": reason,
                     "idempotencyKey": idempotency_key,
                     "ledgerId": outcome.ledger_id,
@@ -205,12 +204,12 @@ pub async fn adjust_credits(
     Ok(Json(json!({
         "applied": outcome.applied,
         "ledgerId": outcome.ledger_id,
-        "balanceAfterMicros": outcome.balance_after_micro_usd,
-        "amountMicros": amount,
+        "balanceAfterMicroCredits": outcome.balance_after_credit_micros,
+        "amountMicroCredits": amount,
         "wallet": {
-            "balanceMicros": snapshot.balance_micro_usd,
-            "heldMicros": snapshot.held_micro_usd,
-            "availableMicros": snapshot.available_micro_usd,
+            "balanceMicroCredits": snapshot.balance_credit_micros,
+            "heldMicroCredits": snapshot.held_credit_micros,
+            "availableMicroCredits": snapshot.available_credit_micros,
         },
     })))
 }
@@ -219,9 +218,9 @@ pub async fn adjust_credits(
 #[serde(rename_all = "camelCase")]
 pub struct AdminQuotaPatch {
     #[serde(default)]
-    pub monthly_limit_micros: Option<i64>,
+    pub monthly_limit_micro_credits: Option<i64>,
     #[serde(default)]
-    pub low_balance_threshold_micros: Option<i64>,
+    pub low_balance_threshold_micro_credits: Option<i64>,
 }
 
 /// `PATCH /v1/admin/users/{id}/quota`.
@@ -235,10 +234,11 @@ pub async fn update_quota(
 ) -> ApiResult<Json<Value>> {
     let auth = require_admin_write_owner(&state, &headers).await?;
     admin_mutation_allowed(&state, auth.admin.id).await?;
-    let monthly_limit = validate_limit("monthlyLimitMicros", patch.monthly_limit_micros)?;
+    let monthly_limit =
+        validate_limit("monthlyLimitMicroCredits", patch.monthly_limit_micro_credits)?;
     let low_balance = validate_limit(
-        "lowBalanceThresholdMicros",
-        patch.low_balance_threshold_micros,
+        "lowBalanceThresholdMicroCredits",
+        patch.low_balance_threshold_micro_credits,
     )?;
 
     let user = sqlx::query("SELECT status FROM users WHERE id = $1")
@@ -275,8 +275,8 @@ pub async fn update_quota(
             ip: Some(&ip),
             user_agent: user_agent(&headers),
             metadata: json!({
-                "monthlyLimitMicros": monthly_limit,
-                "lowBalanceThresholdMicros": low_balance,
+                "monthlyLimitMicroCredits": monthly_limit,
+                "lowBalanceThresholdMicroCredits": low_balance,
                 "at": Utc::now(),
             }),
         },
@@ -288,13 +288,13 @@ pub async fn update_quota(
         .map_err(|error| ApiError::internal(format!("db: {error}")))?;
     Ok(Json(json!({
         "quota": {
-            "monthlyLimitMicros": snapshot.monthly_limit_micro_usd,
-            "monthlySpentMicros": snapshot.monthly_spent_micro_usd,
-            "monthlyHeldMicros": snapshot.monthly_held_micro_usd,
-            "monthlyRemainingMicros": snapshot.monthly_remaining_micro_usd,
+            "monthlyLimitMicroCredits": snapshot.monthly_limit_credit_micros,
+            "monthlySpentMicroCredits": snapshot.monthly_spent_credit_micros,
+            "monthlyHeldMicroCredits": snapshot.monthly_held_credit_micros,
+            "monthlyRemainingMicroCredits": snapshot.monthly_remaining_credit_micros,
             "periodStart": snapshot.period.start,
             "periodEnd": snapshot.period.end,
         },
-        "lowBalanceThresholdMicros": snapshot.low_balance_threshold_micro_usd,
+        "lowBalanceThresholdMicroCredits": snapshot.low_balance_threshold_credit_micros,
     })))
 }

@@ -9,8 +9,9 @@ Guia operacional para agentes de código que trabalham neste repositório. Leia 
 `zylara-api` é o backend Rust do provedor nativo ZylaraAI. Ele expõe:
 
 - contas de usuário (Google OIDC + e-mail/senha), sessão web e OAuth 2.0 PKCE para o app desktop;
-- API keys de inferência (`zyl_sk_…`), carteira de créditos em micro-USD, quota mensal e ledger append-only;
-- billing com Stripe Checkout, webhooks assinados/idempotentes, refunds e disputes;
+- API keys de inferência (`zyl_sk_…`), carteira de créditos em micro-créditos (1.000 créditos = US$ 0,93 de custo de provedor), quota mensal e ledger append-only;
+- times Business (`teams`, `team_members`): pool do owner compartilhado com membros, cota mensal por membro e allowlist de modelos, gerenciados em `/v1/team*`;
+- billing com Stripe Checkout (pacotes avulsos e assinaturas mensais, incluindo `business-149`), webhooks assinados/idempotentes, refunds e disputes;
 - catálogo de modelos e preços sincronizado das APIs oficiais dos provedores + `models.dev`;
 - gateway de inferência nos protocolos nativos `openai-chat`, `openai-responses`, `anthropic` e `google`, com tee de uso, hold e liquidação;
 - console administrativo privado (`/v1/admin/*`) com autenticação por duas chaves (K1 + TOTP), RBAC (`owner`/`operator`/`read_only`), auditoria, monitoramento/alertas e métricas de desempenho do host;
@@ -183,7 +184,7 @@ Campos compartilhados: `pool: PgPool`, `http: reqwest::Client`, `config: Arc<Con
 ### Formato
 
 - **JSON em `camelCase`** (via `#[serde(rename_all = "camelCase")]`); banco e config em `snake_case`.
-- Dinheiro é **sempre inteiro em micro-USD**: `1 USD = 1_000_000` micro-USD. Nunca use `f64` para dinheiro; arredondamento é meio-para-cima (`round`). Preços do catálogo são USD por milhão de tokens, convertidos para micro-USD por token no registro/motor de preço.
+- **Custo de provedor e preços** são inteiros em **micro-USD** (`1 USD = 1_000_000` micro-USD), incluindo `usage_records.cost_micro_usd`, relatórios de tráfego/desempenho e preços de catálogo (USD por milhão de tokens convertido para micro-USD por token). A **cota do usuário** é inteira em **micro-créditos** (`1 crédito = 1_000_000` micro-créditos; `creditValueMicroUsd = 930` micro-USD de custo de provedor por crédito, então `1.000 créditos = US$ 0,93`). Converta custo de provedor em micro-créditos apenas com `credits::pricing` (`credit_micros_from_provider_micros_round/ceil`), nunca com `f64`; arredondamento é meio-para-cima (`round`) e holds arredondam para cima. Saldos, holds, limites, limites de API key, compras, assinaturas e ledger usam micro-créditos. Em times Business, `credit_holds.billing_user_id`/`usage_records.billing_user_id` são o owner pagador e `user_id` é o ator; `resolve_billing_context` decide a carteira (pessoal, owner ou membro ativo) e `team` só fica ativo com assinatura vinculada `active`/`trialing` e plano com `maxMembers`.
 - Datas em RFC3339/UTC (`DateTime<Utc>`); filtros de uso aceitam RFC3339, `YYYY-MM-DD` ou epoch em ms (`to` é exclusivo quando é data pura). Agrupamentos de uso são UTC.
 - Erros usam `ApiError` com **código estável** em `snake_case` e mensagem em pt-BR. Cada protocolo de inferência tem seu envelope nativo (`ErrorStyle::{OpenAi, Anthropic, Google}`); não invente outro formato para rotas de inferência.
 - `ApiError::internal(detail)` registra o detalhe com `tracing::error!` e devolve uma mensagem genérica ao cliente. **Nunca** devolva SQL, stack trace, mensagem de biblioteca ou segredo ao cliente.
@@ -215,7 +216,7 @@ Estas regras **não são negociáveis**; qualquer código novo deve preservá-la
 
 1. **Sem PII/segredos em logs, snapshots, alertas, erros ou auditoria.** Nunca registre prompts, respostas de modelos, corpos, headers de autorização, cookies, tokens, query strings sensíveis, e-mails, chaves ou senhas. `logging::sanitize` redige padrões conhecidos e descarta chaves sensíveis, mas isso é defesa em profundidade: não passe esses dados para `tracing`/`active_logs` em primeiro lugar.
 2. **Dados em repouso:** e-mail, nome, `stripe_customer_id`, subject OAuth e e-mails de identidade são cifrados com AES-256-GCM (AAD por campo/linha, keyring versionado em `DATA_ENCRYPTION_KEYS`/`DATA_ENCRYPTION_ACTIVE_KEY_ID`). Buscas usam blind index HMAC (`BLIND_INDEX_KEY`), nunca igualdade em texto claro. Senhas usam Argon2id; tokens (sessão, OAuth, API keys, e-mails) são armazenados só como hash; TOTP admin é cifrado. Nunca grave uma coluna cifrada em claro nem logue chaves.
-3. **Consistência financeira:** toda movimentação de créditos passa por transação com lock da carteira (`SELECT … FOR UPDATE`) e chave de idempotência (`usage:<requestId>`, `purchase:<purchaseId>`, `refund:<chargeId>:<amount>`, `dispute:<id>`, `admin-adjust:<idempotencyKey>`). `credit_ledger` é append-only; `wallets.balance_micro_usd` precisa reconciliar com o último `balance_after_micro_usd`. Nunca debite/credite sem ledger e nunca capture um hold sem registrar `usage_records`.
+3. **Consistência financeira:** toda movimentação de créditos passa por transação com lock da carteira (`SELECT … FOR UPDATE`) e chave de idempotência (`usage:<requestId>`, `purchase:<purchaseId>`, `refund:<chargeId>:<amount>`, `dispute:<id>`, `admin-adjust:<idempotencyKey>`). `credit_ledger` é append-only; `wallets.balance_credits_micros` precisa reconciliar com o último `balance_after_credits_micros`. Nunca debite/credite sem ledger e nunca capture um hold sem registrar `usage_records` (`cost_micro_usd` do provedor + `cost_credits_micros` cobrado). Times Business pertencem ao owner (`teams.owner_user_id` único), têm no máximo um time por membro (`team_members.user_id` único) e só o owner gerencia `/v1/team*`; membros ativos não compram pacotes/planos (`team_member_cannot_purchase`) nem editam a própria cota (`member_quota_managed`), e a allowlist de modelos é revalidada em `/v1/models` e na inferência (`model_not_allowed`).
 4. **Holds e liquidação:** `open_hold` reserva fundos respeitando `spendable = min(saldo - holds, limite mensal - gasto mensal - holds mensais)`; o hold tem TTL (`HOLD_TTL_SECS`, padrão 35 min) e é liberado em erro 4xx/5xx antes do stream. A liquidação recalcula o custo real pelo `price_snapshot`, captura o hold, debita a carteira e grava `usage_records` + ledger na mesma transação; repetir a liquidação não cobra duas vezes. Desconexão do cliente liquida com uso parcial/estimado (`usage_estimated`) e nunca deixa hold pendurado.
 5. **Stripe:** valide assinatura sobre o corpo bruto (`Stripe-Signature`, tolerância de 300 s, comparação em tempo constante); sem segredo → 503; assinatura inválida → 400. Deduplicate por `event_id` em `stripe_events` com lease (`received`/`processing`/`processed`/`failed`) para ser crash-safe. Valide `metadata.purchase_id/user_id/pack_id`, moeda e `amount_subtotal`/`amount_total` antes de creditar. Refund/dispute só revertem até o valor original e podem deixar saldo negativo (bloqueia novas requisições). Webhook responde 200 para duplicata processada e 500 para falha temporária.
 6. **Autenticação de usuário:** cookies de sessão sob HTTPS usam nomes `__Host-` (`__Host-zyl_session`, `__Host-zyl_csrf`, `__Host-zyl_oidc`); fallback legado só em HTTP de desenvolvimento. Formulários web usam CSRF double-submit + validação de origem (`Origin` da API ou `Sec-Fetch-Site: same-origin|none`). `return_to` só aceita caminho relativo same-origin ou URL com origem exatamente igual a `PUBLIC_WEB_URL`.
@@ -243,9 +244,9 @@ Estas regras **não são negociáveis**; qualquer código novo deve preservá-la
 | Domínio | Tabelas |
 | --- | --- |
 | Identidade/auth | `users`, `user_identities`, `email_tokens`, `browser_sessions`, `oauth_clients`, `oauth_codes`, `oauth_access_tokens`, `oauth_refresh_tokens`, `oauth_login_states`, `rate_limit_buckets`, `security_audit_log` |
-| Créditos/billing | `wallets`, `credit_holds`, `credit_ledger`, `purchases`, `stripe_events`, `account_limits` |
+| Créditos/billing | `wallets`, `credit_holds` (ator + `billing_user_id`), `credit_ledger`, `purchases` (pacote ou fatura de assinatura), `subscriptions`, `teams`, `team_members`, `stripe_events`, `account_limits` |
 | Catálogo | `upstream_models`, `model_prices`, `model_sync_runs`, `upstream_api_keys` (segredos cifrados, fingerprint HMAC, status/cooldown) |
-| Uso/inferência | `api_keys`, `usage_records` (tokens, cache, `cost_micro_usd`, `latency_ms`, `ttft_ms`, `price_snapshot`, `usage_estimated`, `http_status`, `error_code`) |
+| Uso/inferência | `api_keys`, `usage_records` (tokens, cache, `cost_micro_usd`, `cost_credits_micros`, `latency_ms`, `ttft_ms`, `price_snapshot`, `usage_estimated`, `http_status`, `error_code`) |
 | Operação/logs | `active_logs` |
 | Admin | `admin_users` (inclui `role` `owner`/`operator`/`read_only`, default `owner`), `admin_sessions`, `admin_audit_log`, `upstream_admin_state` |
 | Monitoramento | `monitoring_alert_state`, `monitoring_evaluation`, `monitoring_host_samples` |
@@ -367,7 +368,7 @@ gh run view <run-id> --repo Hyska-Software/zylara-api --log
 
 1. Identifique o módulo e o grupo de roteamento correto; adicione o handler com extractors Axum (`State`, `HeaderMap`, `Query`, `Json`, `Path`) e retorno `ApiResult<Json<…>>` ou `Response`.
 2. Aplique o guard de autenticação/escopo adequado (helpers existentes de sessão/OAuth/admin/API key). Para admin, use `require_admin_read`/`require_admin_write*` e `admin_mutation_allowed`.
-3. Valide entrada e mapeie erros para códigos estáveis; para dinheiro, use micro-USD inteiros; para datas, UTC RFC3339.
+3. Valide entrada e mapeie erros para códigos estáveis; para custo de provedor, use micro-USD inteiros; para cota, saldo e limites, micro-créditos inteiros; para datas, UTC RFC3339.
 4. Se houver escrita: transação + idempotência quando aplicável + auditoria transacional para ações admin.
 5. Atualize `docs/API.md`, adicione teste unitário (lógica pura) e ao menos um teste de integração para o fluxo e para os casos de autenticação/validação. Se afetar o LuminaSite, descreva a mudança de contrato para atualização coordenada no repo do site.
 
@@ -388,7 +389,7 @@ gh run view <run-id> --repo Hyska-Software/zylara-api --log
 ### Mudança em créditos, preços, holds ou Stripe
 
 - Leia `docs/API.md` seções 3–4 e `docs/SECURITY.md` antes.
-- Preserve: aritmética inteira em micro-USD com arredondamento meio-para-cima; snapshot de preço no momento do uso; transação única para hold/liquidação/ledger/usage; idempotência por chave; locks de carteira/compra; validação de assinatura e metadata do Stripe; limite de reversão ao valor original.
+- Preserve: aritmética inteira em micro-créditos para cota e micro-USD para custo de provedor, com arredondamento meio-para-cima (holds para cima); snapshot de preço no momento do uso; transação única para hold/liquidação/ledger/usage; idempotência por chave; locks de carteira/compra/assinatura/time; validação de assinatura e metadata do Stripe; limite de reversão ao valor original; créditos não expiram e cada fatura paga de assinatura concede a cota do plano; `invoice.paid` de plano Business ativa o time na mesma transação do crédito; membros ativos usam o pool do owner respeitando a cota individual e a allowlist de modelos, e membros nunca acessam extrato/portal do owner.
 - Cubra com testes: concorrência/idempotência (ex.: `concurrent_refund_events_do_not_over_reverse_credits`, `stripe_checkout_webhook_idempotency_and_refund_flow`), hold insuficiente, quota mensal, refund/dispute, usage estimado, repetição de liquidação.
 
 ### Mudança no gateway de inferência

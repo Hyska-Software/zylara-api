@@ -348,15 +348,15 @@ async fn credits_snapshot(
     let totals = sqlx::query(
         "SELECT
             COALESCE((
-                SELECT SUM(w.balance_micro_usd)
+                SELECT SUM(w.balance_credits_micros)
                   FROM wallets w
                   JOIN users u ON u.id = w.user_id
                  WHERE u.status <> 'deleted'
             ), 0)::BIGINT AS total_balance,
             COALESCE((
-                SELECT SUM(h.amount_micro_usd)
+                SELECT SUM(h.amount_credits_micros)
                   FROM credit_holds h
-                  JOIN users u ON u.id = h.user_id
+                  JOIN users u ON u.id = h.billing_user_id
                  WHERE u.status <> 'deleted' AND h.status = 'held' AND h.expires_at > now()
             ), 0)::BIGINT AS total_held",
     )
@@ -368,11 +368,11 @@ async fn credits_snapshot(
 
     let spending = sqlx::query(
         "SELECT
-            COALESCE(SUM(cost_micro_usd) FILTER (WHERE created_at >= now() - interval '1 hour'), 0)::BIGINT AS last_1h,
-            COALESCE(SUM(cost_micro_usd) FILTER (WHERE created_at >= now() - interval '24 hours'), 0)::BIGINT AS last_24h,
-            COALESCE(SUM(cost_micro_usd) FILTER (WHERE created_at >= now() - interval '7 days'), 0)::BIGINT AS last_7d,
-            COALESCE(SUM(cost_micro_usd), 0)::BIGINT AS last_30d,
-            COALESCE(SUM(cost_micro_usd) FILTER (WHERE created_at >= $1 AND created_at <= $2), 0)::BIGINT AS range_spent
+            COALESCE(SUM(cost_credits_micros) FILTER (WHERE created_at >= now() - interval '1 hour'), 0)::BIGINT AS last_1h,
+            COALESCE(SUM(cost_credits_micros) FILTER (WHERE created_at >= now() - interval '24 hours'), 0)::BIGINT AS last_24h,
+            COALESCE(SUM(cost_credits_micros) FILTER (WHERE created_at >= now() - interval '7 days'), 0)::BIGINT AS last_7d,
+            COALESCE(SUM(cost_credits_micros), 0)::BIGINT AS last_30d,
+            COALESCE(SUM(cost_credits_micros) FILTER (WHERE created_at >= $1 AND created_at <= $2), 0)::BIGINT AS range_spent
            FROM usage_records
           WHERE created_at >= now() - interval '30 days'",
     )
@@ -397,7 +397,7 @@ async fn credits_snapshot(
     let purchases = sqlx::query(
         "SELECT COUNT(*)::BIGINT AS paid_count,
                 COALESCE(SUM(amount_cents), 0)::BIGINT AS amount_cents,
-                COALESCE(SUM(credits_micro_usd), 0)::BIGINT AS credits_micros
+                COALESCE(SUM(credits_micros), 0)::BIGINT AS credits_micros
            FROM purchases
           WHERE paid_at IS NOT NULL AND paid_at >= $1 AND paid_at <= $2",
     )
@@ -412,7 +412,7 @@ async fn credits_snapshot(
                     floor(extract(epoch FROM created_at) / $1::double precision)
                     * $1::double precision
                 ) AS bucket,
-                COALESCE(SUM(cost_micro_usd), 0)::BIGINT AS spent_micros
+                COALESCE(SUM(cost_credits_micros), 0)::BIGINT AS spent_micros
            FROM usage_records
           WHERE created_at >= $2 AND created_at <= $3
           GROUP BY 1",
@@ -428,7 +428,7 @@ async fn credits_snapshot(
                     floor(extract(epoch FROM paid_at) / $1::double precision)
                     * $1::double precision
                 ) AS bucket,
-                COALESCE(SUM(credits_micro_usd), 0)::BIGINT AS purchased_micros,
+                COALESCE(SUM(credits_micros), 0)::BIGINT AS purchased_micros,
                 COALESCE(SUM(amount_cents), 0)::BIGINT AS purchased_cents
            FROM purchases
           WHERE paid_at IS NOT NULL AND paid_at >= $2 AND paid_at <= $3
@@ -460,8 +460,8 @@ async fn credits_snapshot(
                 .unwrap_or((0, 0, 0));
             json!({
                 "bucketStart": bucket,
-                "spentMicros": spent,
-                "purchasedMicros": purchased,
+                "spentMicroCredits": spent,
+                "purchasedMicroCredits": purchased,
                 "purchasedCents": purchased_cents,
             })
         })
@@ -469,7 +469,7 @@ async fn credits_snapshot(
 
     let reconciliation = sqlx::query(
         "WITH latest AS (
-            SELECT DISTINCT ON (user_id) user_id, balance_after_micro_usd
+            SELECT DISTINCT ON (user_id) user_id, balance_after_credits_micros
               FROM credit_ledger
              ORDER BY user_id, id DESC
          )
@@ -478,7 +478,7 @@ async fn credits_snapshot(
             (SELECT COUNT(*)::BIGINT
                FROM wallets w
                LEFT JOIN latest l ON l.user_id = w.user_id
-              WHERE w.balance_micro_usd <> COALESCE(l.balance_after_micro_usd, 0)
+              WHERE w.balance_credits_micros <> COALESCE(l.balance_after_credits_micros, 0)
             ) AS mismatches",
     )
     .fetch_one(&state.pool)
@@ -486,22 +486,22 @@ async fn credits_snapshot(
     .map_err(db_error)?;
 
     Ok(json!({
-        "totalBalanceMicros": total_balance,
-        "totalHeldMicros": total_held,
-        "totalAvailableMicros": total_available,
+        "totalBalanceMicroCredits": total_balance,
+        "totalHeldMicroCredits": total_held,
+        "totalAvailableMicroCredits": total_available,
         "spent": {
-            "last1hMicros": last_1h,
-            "last24hMicros": last_24h,
-            "last7dMicros": last_7d,
-            "last30dMicros": last_30d,
-            "rangeMicros": range_spent,
+            "last1hMicroCredits": last_1h,
+            "last24hMicroCredits": last_24h,
+            "last7dMicroCredits": last_7d,
+            "last30dMicroCredits": last_30d,
+            "rangeMicroCredits": range_spent,
         },
-        "averageDailyBurnMicros": average_daily_burn,
+        "averageDailyBurnMicroCredits": average_daily_burn,
         "runwayDays": runway_days,
         "purchases": {
             "paidCount": purchases.get::<i64, _>("paid_count"),
             "amountCents": purchases.get::<i64, _>("amount_cents"),
-            "creditsMicros": purchases.get::<i64, _>("credits_micros"),
+            "creditsMicroCredits": purchases.get::<i64, _>("credits_micros"),
         },
         "series": series,
         "reconciliation": {
@@ -546,7 +546,7 @@ async fn jobs_snapshot(state: &AppState, health: &Value, now: DateTime<Utc>) -> 
     let holds = sqlx::query(
         "SELECT
             COUNT(*) FILTER (WHERE status = 'held' AND expires_at > now())::BIGINT AS active_count,
-            COALESCE(SUM(amount_micro_usd) FILTER (
+            COALESCE(SUM(amount_credits_micros) FILTER (
                 WHERE status = 'held' AND expires_at > now()
             ), 0)::BIGINT AS active_micros,
             COUNT(*) FILTER (
@@ -554,7 +554,7 @@ async fn jobs_snapshot(state: &AppState, health: &Value, now: DateTime<Utc>) -> 
                   AND expires_at <= now() + interval '5 minutes'
             )::BIGINT AS expiring_soon,
             COUNT(*) FILTER (WHERE status = 'held' AND expires_at <= now())::BIGINT AS stale_count,
-            COALESCE(SUM(amount_micro_usd) FILTER (
+            COALESCE(SUM(amount_credits_micros) FILTER (
                 WHERE status = 'held' AND expires_at <= now()
             ), 0)::BIGINT AS stale_micros
            FROM credit_holds",
@@ -577,10 +577,10 @@ async fn jobs_snapshot(state: &AppState, health: &Value, now: DateTime<Utc>) -> 
         },
         "holds": {
             "active": holds.get::<i64, _>("active_count"),
-            "activeMicros": holds.get::<i64, _>("active_micros"),
+            "activeMicroCredits": holds.get::<i64, _>("active_micros"),
             "expiringSoon": holds.get::<i64, _>("expiring_soon"),
             "stale": holds.get::<i64, _>("stale_count"),
-            "staleMicros": holds.get::<i64, _>("stale_micros"),
+            "staleMicroCredits": holds.get::<i64, _>("stale_micros"),
         },
         "cleanup": health["checks"]["cleanup"].clone(),
     }))

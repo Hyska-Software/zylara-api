@@ -51,7 +51,8 @@ async fn reset_database(pool: &PgPool) {
     sqlx::query(
         "TRUNCATE users, user_identities, email_tokens, browser_sessions, oauth_codes,
                   oauth_access_tokens, oauth_refresh_tokens, api_keys, wallets, credit_holds,
-                  credit_ledger, purchases, stripe_events, account_limits, usage_records,
+                  credit_ledger, purchases, subscriptions, stripe_events, account_limits,
+                  teams, team_members, usage_records,
                   upstream_models, model_prices, model_sync_runs, oauth_login_states,
                   rate_limit_buckets, security_audit_log, active_logs,
                   admin_users, admin_sessions, admin_audit_log, upstream_admin_state,
@@ -494,6 +495,19 @@ fn patch_json_request(uri: &str, body: &Value, headers: &[(&str, &str)]) -> Requ
         .unwrap()
 }
 
+fn put_json_request(uri: &str, body: &Value, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(Method::PUT)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap()
+}
+
 fn delete_request(uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
     let mut builder = Request::builder().method(Method::DELETE).uri(uri);
     for (name, value) in headers {
@@ -845,25 +859,25 @@ async fn oauth_desktop_refresh_revocation_and_api_keys_flow() {
     let (status, overview) =
         path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(overview["credits"]["balanceMicros"], 0);
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 0);
     assert_eq!(overview["apiKeyConfigured"], false);
-    assert_eq!(overview["quota"]["monthlyLimitMicros"], Value::Null);
+    assert_eq!(overview["quota"]["monthlyLimitMicroCredits"], Value::Null);
 
     // Quota update.
     let (status, _, body) = send(
         &env.app,
         patch_json_request(
             "/v1/account/quota",
-            &json!({ "monthlyLimitMicros": 25_000_000, "lowBalanceThresholdMicros": 1_000_000 }),
+            &json!({ "monthlyLimitMicroCredits": 25_000_000, "lowBalanceThresholdMicroCredits": 1_000_000 }),
             &[("authorization", &bearer(&session.access_token))],
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let overview: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(overview["quota"]["monthlyLimitMicros"], 25_000_000);
-    assert_eq!(overview["quota"]["monthlyRemainingMicros"], 25_000_000);
-    assert_eq!(overview["credits"]["lowBalanceThresholdMicros"], 1_000_000);
+    assert_eq!(overview["quota"]["monthlyLimitMicroCredits"], 25_000_000);
+    assert_eq!(overview["quota"]["monthlyRemainingMicroCredits"], 25_000_000);
+    assert_eq!(overview["credits"]["lowBalanceThresholdMicroCredits"], 1_000_000);
 
     // API key creation returns secret once and enables inference flag.
     let (status, _, body) = send(
@@ -1008,12 +1022,25 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
     };
     let session = bootstrap_user(&env, "billing@example.com").await;
 
-    // Packs list.
-    let (status, packs) =
+    // Credit catalog: four one-time packs and four monthly plans.
+    let (status, catalog) =
+        path_parameter_get(&env.app, "/v1/billing/catalog", &session.access_token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(catalog["currency"], "usd");
+    assert_eq!(catalog["creditValueMicroUsd"], 930);
+    assert_eq!(catalog["packs"].as_array().unwrap().len(), 4);
+    assert_eq!(catalog["packs"][0]["credits"], 8_000);
+    assert_eq!(catalog["packs"][1]["credits"], 20_500);
+    assert_eq!(catalog["packs"][2]["credits"], 41_500);
+    assert_eq!(catalog["packs"][3]["credits"], 83_000);
+    assert_eq!(catalog["plans"].as_array().unwrap().len(), 5);
+    assert_eq!(catalog["plans"][0]["id"], "monthly-10");
+    assert_eq!(catalog["plans"][0]["credits"], 8_000);
+    assert_eq!(catalog["plans"][0]["interval"], "month");
+    let (status, legacy_packs) =
         path_parameter_get(&env.app, "/v1/billing/packs", &session.access_token).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(packs["packs"].as_array().unwrap().len(), 4);
-    assert_eq!(packs["currency"], "usd");
+    assert_eq!(legacy_packs["packs"].as_array().unwrap().len(), 4);
 
     // Checkout session creation.
     let (status, _, body) = send(
@@ -1028,6 +1055,9 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let checkout: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(checkout["url"], "https://checkout.stripe.test/cs_test_1");
+    assert_eq!(checkout["mode"], "payment");
+    assert_eq!(checkout["credits"], 8_000);
+    assert_eq!(checkout["packId"], "credits-10");
     let purchase_id = checkout["purchaseId"].as_str().unwrap().to_string();
     let stripe_form = env
         .mock
@@ -1099,7 +1129,7 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
     assert_eq!(body["outcome"], "rejected:amount_mismatch");
     let (_, overview) =
         path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
-    assert_eq!(overview["credits"]["balanceMicros"], 0);
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 0);
 
     let (status, body) = send_webhook(&paid_event, "evt_paid_1").await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1107,7 +1137,7 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
 
     let (_, overview) =
         path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
-    assert_eq!(overview["credits"]["balanceMicros"], 10_000_000);
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 8_000_000_000_i64);
 
     // Same event again (Stripe retry) is deduped.
     let (status, body) = send_webhook(&paid_event, "evt_paid_1").await;
@@ -1115,7 +1145,7 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
     assert_eq!(body["duplicate"], true);
     let (_, overview) =
         path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
-    assert_eq!(overview["credits"]["balanceMicros"], 10_000_000);
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 8_000_000_000_i64);
 
     // A different event id with the same paid session is idempotent by purchase.
     let mut paid_event_retry = paid_event.clone();
@@ -1125,7 +1155,7 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
     assert_eq!(body["outcome"], "already_credited");
     let (_, overview) =
         path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
-    assert_eq!(overview["credits"]["balanceMicros"], 10_000_000);
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 8_000_000_000_i64);
 
     // Partial refund reverses credits proportionally.
     let refund_event = json!({
@@ -1143,7 +1173,7 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
     assert_eq!(body["outcome"], "refunded");
     let (_, overview) =
         path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
-    assert_eq!(overview["credits"]["balanceMicros"], 5_000_000);
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 4_000_000_000_i64);
 
     // Duplicate refund with a new event id is not applied twice.
     let mut refund_retry = refund_event.clone();
@@ -1152,7 +1182,7 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let (_, overview) =
         path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
-    assert_eq!(overview["credits"]["balanceMicros"], 5_000_000);
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 4_000_000_000_i64);
 
     // Ledger has purchase + refund entries.
     let (_, ledger) = path_parameter_get(
@@ -1168,8 +1198,8 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
         .map(|item| item["kind"].as_str().unwrap())
         .collect();
     assert_eq!(kinds, vec!["refund", "purchase"]);
-    assert!(ledger["items"][0]["amountMicros"].is_i64());
-    assert!(ledger["items"][0]["balanceAfterMicros"].is_i64());
+    assert!(ledger["items"][0]["amountMicroCredits"].is_i64());
+    assert!(ledger["items"][0]["balanceAfterMicroCredits"].is_i64());
     assert!(ledger["items"][0].get("amountMicroUsd").is_none());
 
     // Invalid signature is rejected.
@@ -1183,6 +1213,318 @@ async fn stripe_checkout_webhook_idempotency_and_refund_flow() {
         .unwrap();
     let (status, _, _) = send(&env.app, bad).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn stripe_subscription_invoice_grants_once_and_tracks_status() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let session = bootstrap_user(&env, "subscriber@example.com").await;
+    let auth = bearer(&session.access_token);
+
+    // Subscription checkout: recurring monthly price with plan/user metadata.
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/billing/checkout-sessions",
+            &json!({ "planId": "monthly-10" }),
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let checkout: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(checkout["mode"], "subscription");
+    assert_eq!(checkout["planId"], "monthly-10");
+    assert_eq!(checkout["credits"], 8_000);
+    assert_eq!(checkout["amountCents"], 1_000);
+    assert_eq!(checkout["url"], "https://checkout.stripe.test/cs_test_1");
+    let local_subscription_id = checkout["sessionId"].as_str().unwrap().to_string();
+    let stripe_form = env
+        .mock
+        .stripe_last_checkout
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("stripe subscription checkout form");
+    assert_eq!(stripe_form.get("mode").map(String::as_str), Some("subscription"));
+    assert_eq!(
+        stripe_form
+            .get("line_items[0][price_data][recurring][interval]")
+            .map(String::as_str),
+        Some("month")
+    );
+    assert_eq!(
+        stripe_form.get("metadata[plan_id]").map(String::as_str),
+        Some("monthly-10")
+    );
+    let subscription_metadata_id = stripe_form
+        .get("subscription_data[metadata][subscription_id]")
+        .cloned()
+        .expect("local subscription id in subscription metadata");
+    assert_eq!(
+        stripe_form.get("metadata[subscription_id]").map(String::as_str),
+        Some(subscription_metadata_id.as_str())
+    );
+    assert_eq!(
+        stripe_form.get("metadata[user_id]").map(String::as_str),
+        Some(session.user_id.to_string().as_str())
+    );
+    // The checkout response's sessionId is the Stripe session id, not the local
+    // subscription id; the metadata carries the local id used by webhooks.
+    assert_eq!(local_subscription_id, "cs_test_1");
+
+    let (status, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["subscription"]["planId"], "monthly-10");
+    assert_eq!(overview["subscription"]["status"], "pending");
+
+    // A second subscription checkout is blocked while one is open.
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/billing/checkout-sessions",
+            &json!({ "planId": "monthly-25" }),
+            &[("authorization", &auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "subscription_exists");
+
+    // Checkout completion only links the Stripe subscription; no credits yet.
+    let completed = json!({
+        "id": "evt_sub_checkout",
+        "type": "checkout.session.completed",
+        "data": { "object": {
+            "id": "cs_test_1",
+            "mode": "subscription",
+            "payment_status": "paid",
+            "subscription": "sub_test_1",
+            "metadata": {
+                "subscription_id": subscription_metadata_id,
+                "user_id": session.user_id.to_string(),
+                "plan_id": "monthly-10"
+            }
+        }}
+    });
+    let (status, _, body) = send(&env.app, signed_webhook_request(&completed)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["outcome"],
+        "subscription_checkout_completed"
+    );
+    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 0);
+    assert_eq!(overview["subscription"]["status"], "pending");
+
+    // First paid invoice (subscription_create) grants the plan credits once.
+    let invoice_metadata = json!({
+        "subscription_id": subscription_metadata_id,
+        "user_id": session.user_id.to_string(),
+        "plan_id": "monthly-10"
+    });
+    let invoice_paid = |event_id: &str, invoice_id: &str, reason: &str, subtotal: i64, end: i64| {
+        json!({
+            "id": event_id,
+            "type": "invoice.paid",
+            "data": { "object": {
+                "id": invoice_id,
+                "subscription": "sub_test_1",
+                "parent": { "subscription_details": {
+                    "subscription": "sub_test_1",
+                    "metadata": invoice_metadata
+                }},
+                "billing_reason": reason,
+                "status": "paid",
+                "currency": "usd",
+                "subtotal": subtotal,
+                "amount_paid": subtotal,
+                "payment_intent": format!("pi_{invoice_id}"),
+                "lines": { "data": [{
+                    "period": { "start": 1_800_000_000, "end": end }
+                }]}
+            }}
+        })
+    };
+
+    let first_invoice = invoice_paid("evt_sub_inv_1", "in_sub_1", "subscription_create", 1000, 1_802_592_000);
+    let (status, _, body) = send(&env.app, signed_webhook_request(&first_invoice)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["outcome"],
+        "subscription_credited"
+    );
+    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 8_000_000_000_i64);
+    assert_eq!(overview["subscription"]["planId"], "monthly-10");
+    assert_eq!(overview["subscription"]["status"], "active");
+    assert_eq!(overview["subscription"]["cancelAtPeriodEnd"], false);
+    assert!(overview["subscription"]["currentPeriodEnd"].is_string());
+
+    // Duplicate event id is deduped; a new event id for the same invoice is
+    // idempotent by invoice hash and never grants twice.
+    let (status, _, body) = send(&env.app, signed_webhook_request(&first_invoice)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["duplicate"],
+        true
+    );
+    let retry_invoice = invoice_paid("evt_sub_inv_1_retry", "in_sub_1", "subscription_create", 1000, 1_802_592_000);
+    let (status, _, body) = send(&env.app, signed_webhook_request(&retry_invoice)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["outcome"],
+        "already_credited"
+    );
+    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 8_000_000_000_i64);
+
+    // Wrong amount is rejected; proration/update invoices do not grant credits.
+    let bad_amount = invoice_paid("evt_sub_inv_bad", "in_sub_bad", "subscription_cycle", 999, 1_805_184_000);
+    let (status, _, body) = send(&env.app, signed_webhook_request(&bad_amount)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["outcome"],
+        "rejected:amount_mismatch"
+    );
+    let update_invoice = invoice_paid("evt_sub_inv_update", "in_sub_update", "subscription_update", 1000, 1_805_184_000);
+    let (status, _, body) = send(&env.app, signed_webhook_request(&update_invoice)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["outcome"],
+        "ignored:billing_reason:subscription_update"
+    );
+    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 8_000_000_000_i64);
+
+    // Failed payment marks the subscription past_due without granting credits.
+    let payment_failed = json!({
+        "id": "evt_sub_fail_1",
+        "type": "invoice.payment_failed",
+        "data": { "object": {
+            "id": "in_sub_failed",
+            "subscription": "sub_test_1",
+            "parent": { "subscription_details": {
+                "subscription": "sub_test_1",
+                "metadata": invoice_metadata
+            }}
+        }}
+    });
+    let (status, _, body) = send(&env.app, signed_webhook_request(&payment_failed)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["outcome"],
+        "invoice_payment_failed"
+    );
+    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert_eq!(overview["subscription"]["status"], "past_due");
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 8_000_000_000_i64);
+
+    // Subscription updated: active again and scheduled to cancel at period end.
+    let subscription_updated = json!({
+        "id": "evt_sub_upd_1",
+        "type": "customer.subscription.updated",
+        "data": { "object": {
+            "id": "sub_test_1",
+            "status": "active",
+            "cancel_at_period_end": true,
+            "current_period_start": 1_800_000_000,
+            "current_period_end": 1_802_592_000,
+            "metadata": {
+                "subscription_id": subscription_metadata_id,
+                "user_id": session.user_id.to_string(),
+                "plan_id": "monthly-10"
+            }
+        }}
+    });
+    let (status, _, body) = send(&env.app, signed_webhook_request(&subscription_updated)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["outcome"],
+        "subscription_updated"
+    );
+    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert_eq!(overview["subscription"]["status"], "active");
+    assert_eq!(overview["subscription"]["cancelAtPeriodEnd"], true);
+
+    // Renewal invoice grants the next monthly batch and moves the period end.
+    let second_invoice = invoice_paid("evt_sub_inv_2", "in_sub_2", "subscription_cycle", 1000, 1_805_184_000);
+    let (status, _, body) = send(&env.app, signed_webhook_request(&second_invoice)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["outcome"],
+        "subscription_credited"
+    );
+    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 16_000_000_000_i64);
+    let period_end_after_cycle = overview["subscription"]["currentPeriodEnd"].clone();
+
+    // Partial refund of a subscription invoice reverses credits proportionally
+    // and finds the grant through the invoice id.
+    let refund = json!({
+        "id": "evt_sub_refund_1",
+        "type": "charge.refunded",
+        "data": { "object": {
+            "id": "ch_sub_2",
+            "payment_intent": "pi_in_sub_2",
+            "invoice": "in_sub_2",
+            "amount_refunded": 500
+        }}
+    });
+    let (status, _, body) = send(&env.app, signed_webhook_request(&refund)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["outcome"],
+        "refunded"
+    );
+    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 12_000_000_000_i64);
+    assert_eq!(
+        overview["subscription"]["currentPeriodEnd"],
+        period_end_after_cycle
+    );
+
+    // Deletion hides the open subscription from the overview while keeping
+    // already granted credits.
+    let subscription_deleted = json!({
+        "id": "evt_sub_del_1",
+        "type": "customer.subscription.deleted",
+        "data": { "object": {
+            "id": "sub_test_1",
+            "status": "canceled",
+            "cancel_at_period_end": false,
+            "metadata": {
+                "subscription_id": subscription_metadata_id,
+                "user_id": session.user_id.to_string(),
+                "plan_id": "monthly-10"
+            }
+        }}
+    });
+    let (status, _, body) = send(&env.app, signed_webhook_request(&subscription_deleted)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["outcome"],
+        "subscription_deleted"
+    );
+    let (_, overview) = path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
+    assert!(overview["subscription"].is_null());
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 12_000_000_000_i64);
+
+    let (_, ledger) = path_parameter_get(&env.app, "/v1/account/credits/ledger", &session.access_token).await;
+    let kinds: Vec<&str> = ledger["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["refund", "subscription_grant", "subscription_grant"]
+    );
 }
 
 async fn create_api_key(env: &TestEnv, access_token: &str) -> String {
@@ -1412,7 +1754,7 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
     let mut usage_row: Option<(String, i64, i64, i64, i64, i64, bool)> = None;
     for _ in 0..50 {
         usage_row = sqlx::query_as(
-            "SELECT status, input_tokens, cache_read_tokens, output_tokens, cost_micro_usd, cost_micro_usd, usage_estimated
+            "SELECT status, input_tokens, cache_read_tokens, output_tokens, cost_micro_usd, cost_credits_micros, usage_estimated
                FROM usage_records WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1",
         )
         .bind(session.user_id)
@@ -1429,21 +1771,25 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
         input_tokens,
         cache_read,
         output_tokens,
-        _cost_twice,
-        cost_micros,
+        cost_micro_usd,
+        cost_credit_micros,
         estimated,
     ) = usage_row.expect("usage record");
     assert_eq!(usage_status, "completed");
     assert_eq!(input_tokens, 80);
     assert_eq!(cache_read, 20);
     assert_eq!(output_tokens, 10);
-    assert_eq!(cost_micros, 200); // 80*1 + 20*1 + 10*10 micro-USD
+    assert_eq!(cost_micro_usd, 200); // 80*1 + 20*1 + 10*10 micro-USD
+    assert_eq!(cost_credit_micros, 215_054); // 200 * 1_000_000 / 930, rounded
     assert!(!estimated);
 
     let (_, overview) =
         path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
-    assert_eq!(overview["credits"]["balanceMicros"], 10_000_000 - 200);
-    assert_eq!(overview["credits"]["heldMicros"], 0);
+    assert_eq!(
+        overview["credits"]["balanceMicroCredits"],
+        8_000_000_000_i64 - 215_054
+    );
+    assert_eq!(overview["credits"]["heldMicroCredits"], 0);
 
     let (api_key_id,): (Uuid,) = sqlx::query_as(
         "SELECT id FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1",
@@ -1467,7 +1813,7 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
     assert_eq!(status, StatusCode::OK);
     let usage: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(usage["items"].as_array().unwrap().len(), 1);
-    assert_eq!(usage["items"][0]["costMicros"], 200);
+    assert_eq!(usage["items"][0]["costMicroCredits"], 215_054);
     assert_eq!(usage["items"][0]["upstreamProvider"], "openai");
     assert_eq!(usage["items"][0]["apiKeyId"], api_key_id.to_string());
     assert_eq!(usage["items"][0]["apiKeyName"], "Inference");
@@ -1480,9 +1826,9 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(summary["totals"]["requests"], 1);
-    assert_eq!(summary["totals"]["costMicros"], 200);
+    assert_eq!(summary["totals"]["costMicroCredits"], 215_054);
     assert_eq!(summary["groups"][0]["key"], "gpt-5.5-test");
-    assert_eq!(summary["groups"][0]["costMicros"], 200);
+    assert_eq!(summary["groups"][0]["costMicroCredits"], 215_054);
 
     let (status, hourly) = path_parameter_get(
         &env.app,
@@ -1589,7 +1935,7 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
         &env.app,
         patch_json_request(
             "/v1/account/quota",
-            &json!({ "monthlyLimitMicros": 1, "lowBalanceThresholdMicros": null }),
+            &json!({ "monthlyLimitMicroCredits": 1, "lowBalanceThresholdMicroCredits": null }),
             &[("authorization", &bearer(&session.access_token))],
         ),
     )
@@ -1614,13 +1960,13 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
         &env.app,
         patch_json_request(
             "/v1/account/quota",
-            &json!({ "monthlyLimitMicros": null, "lowBalanceThresholdMicros": null }),
+            &json!({ "monthlyLimitMicroCredits": null, "lowBalanceThresholdMicroCredits": null }),
             &[("authorization", &bearer(&session.access_token))],
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    sqlx::query("UPDATE wallets SET balance_micro_usd = 0 WHERE user_id = $1")
+    sqlx::query("UPDATE wallets SET balance_credits_micros = 0 WHERE user_id = $1")
         .bind(session.user_id)
         .execute(&env.pool)
         .await
@@ -1634,7 +1980,7 @@ async fn catalog_sync_streaming_settlement_quota_and_revocation_flow() {
     let error: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(error["error"]["code"], "insufficient_credits");
     assert!(
-        error["error"]["details"]["requiredMicros"]
+        error["error"]["details"]["requiredMicroCredits"]
             .as_i64()
             .unwrap()
             > 0
@@ -2359,7 +2705,7 @@ async fn webhook_reprocesses_an_event_left_unprocessed_after_a_crash() {
 
     let (_, overview) =
         path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
-    assert_eq!(overview["credits"]["balanceMicros"], 10_000_000);
+    assert_eq!(overview["credits"]["balanceMicroCredits"], 8_000_000_000_i64);
     let (status_value,): (String,) =
         sqlx::query_as("SELECT status FROM stripe_events WHERE event_id = 'evt_recovered_1'")
             .fetch_one(&env.pool)
@@ -2606,7 +2952,7 @@ async fn concurrent_refund_events_do_not_over_reverse_credits() {
     let (_, overview) =
         path_parameter_get(&env.app, "/v1/account/overview", &session.access_token).await;
     assert_eq!(
-        overview["credits"]["balanceMicros"], 5_000_000,
+        overview["credits"]["balanceMicroCredits"], 4_000_000_000_i64,
         "total reversal must equal the 50% cumulative refund, not double-count"
     );
 }
@@ -2957,20 +3303,20 @@ async fn browser_session_account_access_cors_and_csrf_flow() {
         &env.app,
         patch_json_request(
             "/v1/account/quota",
-            &json!({ "monthlyLimitMicros": 25_000_000, "lowBalanceThresholdMicros": 1_000_000 }),
+            &json!({ "monthlyLimitMicroCredits": 25_000_000, "lowBalanceThresholdMicroCredits": 1_000_000 }),
             &write_headers,
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let quota: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(quota["quota"]["monthlyLimitMicros"], 25_000_000);
+    assert_eq!(quota["quota"]["monthlyLimitMicroCredits"], 25_000_000);
 
     let (status, _, _) = send(
         &env.app,
         patch_json_request(
             "/v1/account/quota",
-            &json!({ "monthlyLimitMicros": 1 }),
+            &json!({ "monthlyLimitMicroCredits": 1 }),
             &[("cookie", &session.cookie), ("origin", origin)],
         ),
     )
@@ -2981,7 +3327,7 @@ async fn browser_session_account_access_cors_and_csrf_flow() {
         &env.app,
         patch_json_request(
             "/v1/account/quota",
-            &json!({ "monthlyLimitMicros": 1 }),
+            &json!({ "monthlyLimitMicroCredits": 1 }),
             &[
                 ("cookie", &session.cookie),
                 ("origin", "https://evil.test"),
@@ -3597,7 +3943,7 @@ async fn admin_auth_requires_two_keys_and_isolated_session() {
 
     // Mutations require the per-session CSRF token and site Origin.
     let quota_uri = format!("/v1/admin/users/{}/quota", user.user_id);
-    let quota_body = json!({ "monthlyLimitMicros": 1_000_000, "lowBalanceThresholdMicros": 0 });
+    let quota_body = json!({ "monthlyLimitMicroCredits": 1_000_000, "lowBalanceThresholdMicroCredits": 0 });
     let (status, _, body) = send(
         &env.app,
         patch_json_request(
@@ -3769,7 +4115,7 @@ async fn admin_replay_and_reauth_protect_sensitive_actions() {
     .unwrap();
     let adjust_uri = format!("/v1/admin/users/{}/credits/adjust", user.user_id);
     let adjust_body = json!({
-        "amountMicros": 1_000_000,
+        "amountMicroCredits": 1_000_000,
         "reason": "Ajuste após reautenticação",
         "idempotencyKey": "reauth-adjust-key-0001",
     });
@@ -3807,7 +4153,7 @@ async fn admin_replay_and_reauth_protect_sensitive_actions() {
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let adjusted: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(adjusted["applied"], true);
-    assert_eq!(adjusted["wallet"]["balanceMicros"], 1_000_000);
+    assert_eq!(adjusted["wallet"]["balanceMicroCredits"], 1_000_000);
 }
 
 #[tokio::test]
@@ -3849,7 +4195,7 @@ async fn admin_manages_users_credits_quota_and_audit() {
     // Credit adjustment: positive, idempotent replay, rejected overdraft, debit.
     let adjust_uri = format!("/v1/admin/users/{user_id}/credits/adjust");
     let credit_body = json!({
-        "amountMicros": 5_000_000,
+        "amountMicroCredits": 5_000_000,
         "reason": "Crédito promocional de teste",
         "idempotencyKey": "admin-credit-adjust-0001",
     });
@@ -3861,7 +4207,7 @@ async fn admin_manages_users_credits_quota_and_audit() {
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let first: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(first["applied"], true);
-    assert_eq!(first["wallet"]["balanceMicros"], 5_000_000);
+    assert_eq!(first["wallet"]["balanceMicroCredits"], 5_000_000);
 
     let (status, _, body) = send(
         &env.app,
@@ -3874,7 +4220,7 @@ async fn admin_manages_users_credits_quota_and_audit() {
     assert_eq!(replay["ledgerId"], first["ledgerId"]);
 
     let overdraft = json!({
-        "amountMicros": -9_000_000,
+        "amountMicroCredits": -9_000_000,
         "reason": "Débito acima do saldo",
         "idempotencyKey": "admin-credit-adjust-0002",
     });
@@ -3887,7 +4233,7 @@ async fn admin_manages_users_credits_quota_and_audit() {
     assert_eq!(response_error_code(&body), "insufficient_available_credits");
 
     let debit = json!({
-        "amountMicros": -1_000_000,
+        "amountMicroCredits": -1_000_000,
         "reason": "Estorno administrativo de teste",
         "idempotencyKey": "admin-credit-adjust-0003",
     });
@@ -3898,7 +4244,7 @@ async fn admin_manages_users_credits_quota_and_audit() {
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let debited: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(debited["wallet"]["balanceMicros"], 4_000_000);
+    assert_eq!(debited["wallet"]["balanceMicroCredits"], 4_000_000);
 
     let ledger_uri = format!("/v1/admin/users/{user_id}/ledger");
     let (status, _, body) = send(&env.app, get_request(&ledger_uri, &[("cookie", &cookie)])).await;
@@ -3906,17 +4252,17 @@ async fn admin_manages_users_credits_quota_and_audit() {
     let ledger: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(ledger["items"].as_array().unwrap().len(), 2);
     assert_eq!(ledger["items"][0]["kind"], "admin_adjustment");
-    assert_eq!(ledger["items"][0]["amountMicros"], debited["amountMicros"]);
+    assert_eq!(ledger["items"][0]["amountMicroCredits"], debited["amountMicroCredits"]);
     assert_eq!(
-        ledger["items"][0]["balanceAfterMicros"],
-        debited["balanceAfterMicros"]
+        ledger["items"][0]["balanceAfterMicroCredits"],
+        debited["balanceAfterMicroCredits"]
     );
     assert!(ledger["items"][0].get("amountMicroUsd").is_none());
 
     // Quota override.
     let quota_body = json!({
-        "monthlyLimitMicros": 2_000_000,
-        "lowBalanceThresholdMicros": 250_000,
+        "monthlyLimitMicroCredits": 2_000_000,
+        "lowBalanceThresholdMicroCredits": 250_000,
     });
     let (status, _, body) = send(
         &env.app,
@@ -3929,7 +4275,7 @@ async fn admin_manages_users_credits_quota_and_audit() {
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let quota: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(quota["quota"]["monthlyLimitMicros"], 2_000_000);
+    assert_eq!(quota["quota"]["monthlyLimitMicroCredits"], 2_000_000);
 
     // Suspend blocks the user's existing session; reactivation allows login again.
     let status_uri = format!("/v1/admin/users/{user_id}/status");
@@ -4097,7 +4443,7 @@ async fn admin_manages_all_api_keys_without_exposing_secrets() {
     let item = &list["items"][0];
     assert_eq!(item["id"], key_id.to_string());
     assert_eq!(item["status"], "active");
-    assert_eq!(item["usageLimitMicros"], Value::Null);
+    assert_eq!(item["usageLimitMicroCredits"], Value::Null);
     assert_eq!(item["userEmailMasked"], "a***@example.com");
     assert!(item.get("keyHash").is_none());
     assert!(item.get("secret").is_none());
@@ -4118,7 +4464,7 @@ async fn admin_manages_all_api_keys_without_exposing_secrets() {
     assert!(!detail_text.contains(&key_hash));
     let detail: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(detail["key"]["id"], key_id.to_string());
-    assert_eq!(detail["usage"]["currentPeriodMicros"], 0);
+    assert_eq!(detail["usage"]["currentPeriodMicroCredits"], 0);
 
     // Mutations require both the admin session and a recent two-key reauth.
     sqlx::query(
@@ -4157,7 +4503,7 @@ async fn admin_manages_all_api_keys_without_exposing_secrets() {
         &env.app,
         patch_json_request(
             &detail_uri,
-            &json!({ "usageLimitMicros": -1, "reason": "teste" }),
+            &json!({ "usageLimitMicroCredits": -1, "reason": "teste" }),
             &write_headers,
         ),
     )
@@ -4186,7 +4532,7 @@ async fn admin_manages_all_api_keys_without_exposing_secrets() {
                 "name": "Chave renomeada",
                 "enabled": false,
                 "expiresAt": future_expiry,
-                "usageLimitMicros": 200,
+                "usageLimitMicroCredits": 200,
                 "usageLimitPeriod": "daily",
                 "reason": "Revisão administrativa",
             }),
@@ -4198,7 +4544,7 @@ async fn admin_manages_all_api_keys_without_exposing_secrets() {
     let patched: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(patched["key"]["name"], "Chave renomeada");
     assert_eq!(patched["key"]["status"], "disabled");
-    assert_eq!(patched["key"]["usageLimitMicros"], 200);
+    assert_eq!(patched["key"]["usageLimitMicroCredits"], 200);
     assert_eq!(patched["key"]["usageLimitPeriod"], "daily");
     assert!(patched["key"]["adminDisabledAt"].is_string());
     let (status, _, body) = send(
@@ -4216,7 +4562,7 @@ async fn admin_manages_all_api_keys_without_exposing_secrets() {
             &detail_uri,
             &json!({
                 "enabled": true,
-                "usageLimitMicros": 200,
+                "usageLimitMicroCredits": 200,
                 "usageLimitPeriod": "daily",
                 "reason": "Liberar novamente",
             }),
@@ -4229,10 +4575,10 @@ async fn admin_manages_all_api_keys_without_exposing_secrets() {
     assert_eq!(enabled["key"]["status"], "active");
     sqlx::query(
         "INSERT INTO usage_records
-            (id, request_id, user_id, api_key_id, upstream, model_id, protocol, status,
-             input_tokens, output_tokens, cost_micro_usd)
-         VALUES ($1, 'admin-api-key-limit-1', $2, $3, 'openai', 'gpt-test', 'openai-chat',
-                 'completed', 10, 5, 200)",
+            (id, request_id, user_id, billing_user_id, api_key_id, upstream, model_id, protocol, status,
+             input_tokens, output_tokens, cost_micro_usd, cost_credits_micros)
+         VALUES ($1, 'admin-api-key-limit-1', $2, $2, $3, 'openai', 'gpt-test', 'openai-chat',
+                 'completed', 10, 5, 200, 200)",
     )
     .bind(Uuid::new_v4())
     .bind(user.user_id)
@@ -4258,9 +4604,9 @@ async fn admin_manages_all_api_keys_without_exposing_secrets() {
     assert_eq!(response_error_code(&body), "api_key_limit_exceeded");
     let (_, _, body) = send(&env.app, get_request(&detail_uri, &[("cookie", &cookie)])).await;
     let detail: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(detail["key"]["usageSpentMicros"], 200);
+    assert_eq!(detail["key"]["usageSpentMicroCredits"], 200);
     assert_eq!(detail["key"]["limitExceeded"], true);
-    assert_eq!(detail["usage"]["last30d"]["spentMicros"], 200);
+    assert_eq!(detail["usage"]["last30d"]["spentMicroCredits"], 200);
 
     // Explicit null clears the limit and a new period is accepted.
     let (status, _, body) = send(
@@ -4268,7 +4614,7 @@ async fn admin_manages_all_api_keys_without_exposing_secrets() {
         patch_json_request(
             &detail_uri,
             &json!({
-                "usageLimitMicros": null,
+                "usageLimitMicroCredits": null,
                 "usageLimitPeriod": "total",
                 "reason": "Remover limite",
             }),
@@ -4278,7 +4624,7 @@ async fn admin_manages_all_api_keys_without_exposing_secrets() {
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let cleared: Value = serde_json::from_slice(&body).unwrap();
-    assert!(cleared["key"]["usageLimitMicros"].is_null());
+    assert!(cleared["key"]["usageLimitMicroCredits"].is_null());
     assert_eq!(cleared["key"]["usageLimitPeriod"], "total");
     let (status, _, body) = send(
         &env.app,
@@ -4375,8 +4721,8 @@ async fn monitoring_snapshot_alerts_notify_and_acknowledge() {
     let user_id = user.user_id;
 
     sqlx::query(
-        "INSERT INTO wallets (user_id, balance_micro_usd) VALUES ($1, 5000000)
-         ON CONFLICT (user_id) DO UPDATE SET balance_micro_usd = 5000000",
+        "INSERT INTO wallets (user_id, balance_credits_micros) VALUES ($1, 5000000)
+         ON CONFLICT (user_id) DO UPDATE SET balance_credits_micros = 5000000",
     )
     .bind(user_id)
     .execute(&env.pool)
@@ -4384,7 +4730,7 @@ async fn monitoring_snapshot_alerts_notify_and_acknowledge() {
     .unwrap();
     sqlx::query(
         "INSERT INTO credit_ledger
-            (user_id, kind, amount_micro_usd, balance_after_micro_usd, reference_type,
+            (user_id, kind, amount_credits_micros, balance_after_credits_micros, reference_type,
              reference_id, idempotency_key, metadata, created_at)
          VALUES ($1, 'purchase', 5000000, 5000000, 'test', 'monitor',
                  'monitor-ledger-1', '{}'::jsonb, now() - interval '2 hours')",
@@ -4395,7 +4741,7 @@ async fn monitoring_snapshot_alerts_notify_and_acknowledge() {
     .unwrap();
     sqlx::query(
         "INSERT INTO purchases
-            (id, user_id, pack_id, amount_cents, credits_micro_usd, currency, status,
+            (id, user_id, pack_id, amount_cents, credits_micros, currency, status,
              paid_at, created_at, updated_at)
          VALUES ($1, $2, 'monitor', 1000, 10000000, 'usd', 'paid',
                  now() - interval '1 hour', now() - interval '1 hour', now())",
@@ -4475,10 +4821,10 @@ async fn monitoring_snapshot_alerts_notify_and_acknowledge() {
     {
         sqlx::query(
             "INSERT INTO usage_records
-                (id, request_id, user_id, upstream, model_id, protocol, status,
-                 input_tokens, output_tokens, cost_micro_usd, ttft_ms, latency_ms,
-                 error_code, created_at)
-             VALUES ($1, $2, $3, $4, $5, 'openai-responses', $6, $7, $8, $9, $10,
+                (id, request_id, user_id, billing_user_id, upstream, model_id, protocol, status,
+                 input_tokens, output_tokens, cost_micro_usd, cost_credits_micros,
+                 ttft_ms, latency_ms, error_code, created_at)
+             VALUES ($1, $2, $3, $3, $4, $5, 'openai-responses', $6, $7, $8, $9, $9, $10,
                      $11, $12, now() - ($13::bigint * interval '1 second'))",
         )
         .bind(Uuid::new_v4())
@@ -4568,11 +4914,11 @@ async fn monitoring_snapshot_alerts_notify_and_acknowledge() {
 
     sqlx::query(
         "INSERT INTO credit_holds
-            (id, user_id, request_id, amount_micro_usd, status, expires_at, created_at)
+            (id, user_id, billing_user_id, request_id, amount_credits_micros, status, expires_at, created_at)
          VALUES
-            ($1, $3, 'monitor-hold-stale', 500000, 'held',
+            ($1, $3, $3, 'monitor-hold-stale', 500000, 'held',
              now() - interval '2 hours', now() - interval '3 hours'),
-            ($2, $3, 'monitor-hold-active', 250000, 'held',
+            ($2, $3, $3, 'monitor-hold-active', 250000, 'held',
              now() + interval '20 minutes', now())",
     )
     .bind(Uuid::new_v4())
@@ -4583,7 +4929,7 @@ async fn monitoring_snapshot_alerts_notify_and_acknowledge() {
     .unwrap();
 
     // Simulate a wallet/ledger mismatch after the consistent ledger entry.
-    sqlx::query("UPDATE wallets SET balance_micro_usd = 4900000 WHERE user_id = $1")
+    sqlx::query("UPDATE wallets SET balance_credits_micros = 4900000 WHERE user_id = $1")
         .bind(user_id)
         .execute(&env.pool)
         .await
@@ -4662,9 +5008,9 @@ async fn monitoring_snapshot_alerts_notify_and_acknowledge() {
     assert_eq!(snapshot["jobs"]["stripe"]["stuck"], 1);
     assert_eq!(snapshot["jobs"]["stripe"]["failed24h"], 1);
     assert_eq!(snapshot["jobs"]["holds"]["active"], 1);
-    assert_eq!(snapshot["jobs"]["holds"]["activeMicros"], 250_000);
+    assert_eq!(snapshot["jobs"]["holds"]["activeMicroCredits"], 250_000);
     assert_eq!(snapshot["jobs"]["holds"]["stale"], 1);
-    assert_eq!(snapshot["jobs"]["holds"]["staleMicros"], 500_000);
+    assert_eq!(snapshot["jobs"]["holds"]["staleMicroCredits"], 500_000);
 
     let traffic = &snapshot["traffic"];
     assert_eq!(traffic["summary"]["requests"], 27);
@@ -4698,24 +5044,24 @@ async fn monitoring_snapshot_alerts_notify_and_acknowledge() {
     }));
 
     let credits = &snapshot["credits"];
-    assert_eq!(credits["totalBalanceMicros"], 4_900_000);
-    assert_eq!(credits["totalHeldMicros"], 250_000);
-    assert_eq!(credits["totalAvailableMicros"], 4_650_000);
-    assert_eq!(credits["spent"]["last1hMicros"], 1000);
-    assert_eq!(credits["spent"]["last24hMicros"], 1000);
-    assert_eq!(credits["spent"]["last7dMicros"], 1500);
-    assert_eq!(credits["spent"]["last30dMicros"], 1500);
-    assert_eq!(credits["spent"]["rangeMicros"], 1000);
-    assert_eq!(credits["averageDailyBurnMicros"], 214);
+    assert_eq!(credits["totalBalanceMicroCredits"], 4_900_000);
+    assert_eq!(credits["totalHeldMicroCredits"], 250_000);
+    assert_eq!(credits["totalAvailableMicroCredits"], 4_650_000);
+    assert_eq!(credits["spent"]["last1hMicroCredits"], 1000);
+    assert_eq!(credits["spent"]["last24hMicroCredits"], 1000);
+    assert_eq!(credits["spent"]["last7dMicroCredits"], 1500);
+    assert_eq!(credits["spent"]["last30dMicroCredits"], 1500);
+    assert_eq!(credits["spent"]["rangeMicroCredits"], 1000);
+    assert_eq!(credits["averageDailyBurnMicroCredits"], 214);
     assert_eq!(credits["runwayDays"], 4_650_000 / 214);
     assert_eq!(credits["purchases"]["paidCount"], 1);
     assert_eq!(credits["purchases"]["amountCents"], 1000);
-    assert_eq!(credits["purchases"]["creditsMicros"], 10_000_000);
+    assert_eq!(credits["purchases"]["creditsMicroCredits"], 10_000_000);
     let credit_points = credits["series"].as_array().unwrap();
     assert_eq!(credit_points.len(), 24);
     let purchased: i64 = credit_points
         .iter()
-        .map(|point| point["purchasedMicros"].as_i64().unwrap())
+        .map(|point| point["purchasedMicroCredits"].as_i64().unwrap())
         .sum();
     assert_eq!(purchased, 10_000_000);
     assert_eq!(credits["reconciliation"]["checkedWallets"], 1);
@@ -4825,7 +5171,7 @@ async fn monitoring_snapshot_alerts_notify_and_acknowledge() {
         .execute(&env.pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE wallets SET balance_micro_usd = 5000000 WHERE user_id = $1")
+    sqlx::query("UPDATE wallets SET balance_credits_micros = 5000000 WHERE user_id = $1")
         .bind(user_id)
         .execute(&env.pool)
         .await
@@ -4870,7 +5216,7 @@ async fn monitoring_snapshot_alerts_notify_and_acknowledge() {
         .any(|item| item["ruleKey"] == "wallet_ledger_mismatch" && item["status"] == "resolved"));
 
     // Reopening clears the previous acknowledgement and notifies again.
-    sqlx::query("UPDATE wallets SET balance_micro_usd = 4900000 WHERE user_id = $1")
+    sqlx::query("UPDATE wallets SET balance_credits_micros = 4900000 WHERE user_id = $1")
         .bind(user_id)
         .execute(&env.pool)
         .await
@@ -5011,8 +5357,8 @@ async fn monitoring_webhook_notification_delivers_aggregate_payload() {
     };
     let user = bootstrap_user(&env, "webhook-monitor@example.com").await;
     sqlx::query(
-        "INSERT INTO wallets (user_id, balance_micro_usd) VALUES ($1, 123456)
-         ON CONFLICT (user_id) DO UPDATE SET balance_micro_usd = 123456",
+        "INSERT INTO wallets (user_id, balance_credits_micros) VALUES ($1, 123456)
+         ON CONFLICT (user_id) DO UPDATE SET balance_credits_micros = 123456",
     )
     .bind(user.user_id)
     .execute(&env.pool)
@@ -5304,10 +5650,10 @@ async fn performance_snapshot_reports_host_and_app_metrics() {
         ) = row;
         sqlx::query(
             "INSERT INTO usage_records
-                (id, request_id, user_id, upstream, model_id, protocol, status,
+                (id, request_id, user_id, billing_user_id, upstream, model_id, protocol, status,
                  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                  cost_micro_usd, latency_ms, ttft_ms, http_status, created_at)
-             VALUES ($1, $2, $3, $4, $5, 'openai-responses', $6, $7, $8, $9, $10,
+             VALUES ($1, $2, $3, $3, $4, $5, 'openai-responses', $6, $7, $8, $9, $10,
                      $11, $12, $13, $14, now() - interval '5 minutes')",
         )
         .bind(Uuid::new_v4())
@@ -5852,8 +6198,8 @@ async fn provider_keys_failover_cooldown_and_no_double_failure_charge() {
     let api_key = create_api_key(&env, &user.access_token).await;
     let auth = bearer(&api_key);
     sqlx::query(
-        "INSERT INTO wallets (user_id, balance_micro_usd) VALUES ($1, 5000000)
-         ON CONFLICT (user_id) DO UPDATE SET balance_micro_usd = 5000000",
+        "INSERT INTO wallets (user_id, balance_credits_micros) VALUES ($1, 5000000)
+         ON CONFLICT (user_id) DO UPDATE SET balance_credits_micros = 5000000",
     )
     .bind(user.user_id)
     .execute(&env.pool)
@@ -7068,6 +7414,653 @@ async fn admin_model_and_provider_toggles_affect_gateway_and_ip_gate_returns_404
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn business_team_shares_pool_with_member_limits_models_and_billing_guards() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let reports = sync_all(&env.pool, &env.state.http, &env.state.config).await;
+    assert!(reports[0].ok, "sync failed: {:?}", reports[0].error);
+
+    let owner = bootstrap_user(&env, "biz-owner@example.com").await;
+    let member = bootstrap_user(&env, "biz-member@example.com").await;
+    let owner_auth = bearer(&owner.access_token);
+    let member_auth = bearer(&member.access_token);
+
+    // Catalog exposes Business with seats.
+    let (status, catalog) =
+        path_parameter_get(&env.app, "/v1/billing/catalog", &owner.access_token).await;
+    assert_eq!(status, StatusCode::OK);
+    let business = catalog["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plan| plan["id"] == "business-149")
+        .expect("business plan in catalog");
+    assert_eq!(business["maxMembers"], 10);
+    assert_eq!(business["credits"], 120_000);
+    assert_eq!(business["amountCents"], 14_900);
+
+    // Business subscription checkout and first paid invoice activate the team.
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/billing/checkout-sessions",
+            &json!({ "planId": "business-149" }),
+            &[("authorization", &owner_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let checkout: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(checkout["mode"], "subscription");
+    assert_eq!(checkout["planId"], "business-149");
+    assert_eq!(checkout["credits"], 120_000);
+    assert_eq!(checkout["amountCents"], 14_900);
+    let stripe_form = env
+        .mock
+        .stripe_last_checkout
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("stripe form");
+    let local_subscription_id = stripe_form
+        .get("subscription_data[metadata][subscription_id]")
+        .cloned()
+        .expect("local subscription id");
+    let metadata = json!({
+        "subscription_id": local_subscription_id,
+        "user_id": owner.user_id.to_string(),
+        "plan_id": "business-149",
+    });
+
+    let completed = json!({
+        "id": "evt_biz_checkout",
+        "type": "checkout.session.completed",
+        "data": { "object": {
+            "id": "cs_test_1",
+            "mode": "subscription",
+            "payment_status": "paid",
+            "subscription": "sub_biz_1",
+            "metadata": metadata,
+        }}
+    });
+    let (status, _, body) = send(&env.app, signed_webhook_request(&completed)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    let (_, before_invoice) = path_parameter_get(&env.app, "/v1/team", &owner.access_token).await;
+    assert!(before_invoice["team"].is_null());
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/team/members",
+            &json!({ "email": "biz-member@example.com" }),
+            &[("authorization", &owner_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(response_error_code(&body), "team_not_found");
+
+    let invoice = json!({
+        "id": "evt_biz_invoice_1",
+        "type": "invoice.paid",
+        "data": { "object": {
+            "id": "in_biz_1",
+            "subscription": "sub_biz_1",
+            "parent": { "subscription_details": {
+                "subscription": "sub_biz_1",
+                "metadata": metadata,
+            }},
+            "billing_reason": "subscription_create",
+            "status": "paid",
+            "currency": "usd",
+            "subtotal": 14900,
+            "amount_paid": 14900,
+            "payment_intent": "pi_in_biz_1",
+            "lines": { "data": [{ "period": { "start": 1_800_000_000, "end": 1_805_184_000 } }] }
+        }}
+    });
+    let (status, _, body) = send(&env.app, signed_webhook_request(&invoice)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["outcome"],
+        "subscription_credited"
+    );
+
+    let (_, owner_overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &owner.access_token).await;
+    assert_eq!(
+        owner_overview["credits"]["balanceMicroCredits"],
+        120_000_000_000_i64
+    );
+    assert_eq!(owner_overview["team"]["role"], "owner");
+    assert_eq!(owner_overview["team"]["planId"], "business-149");
+    assert_eq!(owner_overview["team"]["maxMembers"], 10);
+    assert_eq!(owner_overview["team"]["seatsUsed"], 1);
+    assert_eq!(owner_overview["team"]["active"], true);
+    assert_eq!(owner_overview["subscription"]["planId"], "business-149");
+    assert_eq!(owner_overview["subscription"]["status"], "active");
+
+    // Team model allowlist.
+    let (status, _, body) = send(
+        &env.app,
+        put_json_request(
+            "/v1/team/models",
+            &json!({ "allowedModels": ["gpt-5.5-test"] }),
+            &[("authorization", &owner_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let models: Value = serde_json::from_slice(&body).unwrap();
+    let enabled_ids: Vec<&str> = models["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["enabled"] == true)
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(enabled_ids, vec!["gpt-5.5-test"]);
+
+    // Owner adds a member with a 100-credit monthly cap.
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/team/members",
+            &json!({
+                "email": "biz-member@example.com",
+                "monthlyLimitMicroCredits": 100_000_000_i64,
+            }),
+            &[("authorization", &owner_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let added: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(added["member"]["email"], "biz-member@example.com");
+    assert_eq!(added["member"]["status"], "active");
+    assert_eq!(added["member"]["monthlyLimitMicroCredits"], 100_000_000_i64);
+
+    // Self-add and unknown e-mail are rejected.
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/team/members",
+            &json!({ "email": "biz-owner@example.com" }),
+            &[("authorization", &owner_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response_error_code(&body), "cannot_add_self");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/team/members",
+            &json!({ "email": "nobody-here@example.com" }),
+            &[("authorization", &owner_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(response_error_code(&body), "member_not_found");
+
+    // Member overview shows the shared pool and own quota, without owner billing.
+    let (_, member_overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &member.access_token).await;
+    assert_eq!(
+        member_overview["credits"]["balanceMicroCredits"],
+        120_000_000_000_i64
+    );
+    assert_eq!(member_overview["quota"]["monthlyLimitMicroCredits"], 100_000_000_i64);
+    assert_eq!(member_overview["quota"]["monthlySpentMicroCredits"], 0);
+    assert_eq!(member_overview["team"]["role"], "member");
+    assert_eq!(member_overview["team"]["planId"], "business-149");
+    assert_eq!(member_overview["team"]["memberStatus"], "active");
+    assert!(member_overview["subscription"].is_null());
+
+    // Members cannot see the roster or model list; they cannot buy or self-edit quota.
+    let (_, member_team) = path_parameter_get(&env.app, "/v1/team", &member.access_token).await;
+    assert_eq!(member_team["members"].as_array().unwrap().len(), 0);
+    assert!(member_team["allowedModels"].is_null());
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            "/v1/account/quota",
+            &json!({ "monthlyLimitMicroCredits": 1_000_000_000_i64 }),
+            &[("authorization", &member_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "member_quota_managed");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/billing/checkout-sessions",
+            &json!({ "planId": "monthly-10" }),
+            &[("authorization", &member_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "team_member_cannot_purchase");
+
+    // Member API key sees only allowed models and cannot call blocked ones.
+    let member_key = create_api_key(&env, &member.access_token).await;
+    let member_key_auth = bearer(&member_key);
+    let (status, _, body) = send(
+        &env.app,
+        get_request("/v1/models", &[("authorization", &member_key_auth)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: Value = serde_json::from_slice(&body).unwrap();
+    let listed_ids: Vec<&str> = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| model["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed_ids, vec!["gpt-5.5-test"]);
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/responses",
+            &json!({ "model": "gpt-5.5-inline-only", "input": "hello" }),
+            &[("authorization", &member_key_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(response_error_code(&body), "model_not_allowed");
+
+    // Allowed inference spends the owner's wallet and attributes the actor.
+    let request_body = json!({
+        "model": "gpt-5.5-test",
+        "input": "hello there",
+        "stream": true
+    });
+    let (status, _, streamed) = send(
+        &env.app,
+        post_json_request(
+            "/v1/responses",
+            &request_body,
+            &[("authorization", &member_key_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&streamed)
+    );
+    let mut usage_row: Option<(Uuid, Uuid, i64)> = None;
+    for _ in 0..50 {
+        usage_row = sqlx::query_as(
+            "SELECT user_id, billing_user_id, cost_credits_micros
+               FROM usage_records
+              WHERE user_id = $1
+              ORDER BY created_at DESC
+              LIMIT 1",
+        )
+        .bind(member.user_id)
+        .fetch_optional(&env.pool)
+        .await
+        .unwrap();
+        if usage_row.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let (actor_id, billing_id, cost_credits) = usage_row.expect("member usage settled");
+    assert_eq!(actor_id, member.user_id);
+    assert_eq!(billing_id, owner.user_id);
+    assert_eq!(cost_credits, 215_054);
+
+    let (_, owner_overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &owner.access_token).await;
+    assert_eq!(
+        owner_overview["credits"]["balanceMicroCredits"],
+        120_000_000_000_i64 - 215_054
+    );
+    assert_eq!(
+        owner_overview["quota"]["monthlySpentMicroCredits"],
+        215_054
+    );
+    let (_, member_overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &member.access_token).await;
+    assert_eq!(member_overview["quota"]["monthlySpentMicroCredits"], 215_054);
+    assert_eq!(
+        member_overview["quota"]["monthlyRemainingMicroCredits"],
+        100_000_000_i64 - 215_054
+    );
+
+    // Owner's usage view aggregates the team; member's usage view is own-only.
+    let (_, owner_usage) =
+        path_parameter_get(&env.app, "/v1/account/usage", &owner.access_token).await;
+    assert_eq!(owner_usage["items"].as_array().unwrap().len(), 1);
+    assert_eq!(owner_usage["items"][0]["apiKeyName"], "Inference");
+    let (_, member_usage) =
+        path_parameter_get(&env.app, "/v1/account/usage", &member.access_token).await;
+    assert_eq!(member_usage["items"].as_array().unwrap().len(), 1);
+
+    let (_, roster) = path_parameter_get(&env.app, "/v1/team", &owner.access_token).await;
+    assert_eq!(roster["team"]["seatsUsed"], 2);
+    assert_eq!(roster["members"][0]["userId"], member.user_id.to_string());
+    assert_eq!(roster["members"][0]["monthlySpentMicroCredits"], 215_054);
+    assert_eq!(
+        roster["members"][0]["monthlyRemainingMicroCredits"],
+        100_000_000_i64 - 215_054
+    );
+
+    // Zero cap blocks the member before opening a hold.
+    let member_path = format!("/v1/team/members/{}", member.user_id);
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &member_path,
+            &json!({ "monthlyLimitMicroCredits": 0 }),
+            &[("authorization", &owner_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/responses",
+            &request_body,
+            &[("authorization", &member_key_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(response_error_code(&body), "member_quota_exceeded");
+
+    // Suspend + clear limit: member falls back to personal wallet (empty).
+    let (status, _, body) = send(
+        &env.app,
+        patch_json_request(
+            &member_path,
+            &json!({ "monthlyLimitMicroCredits": null, "status": "suspended" }),
+            &[("authorization", &owner_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let updated: Value = serde_json::from_slice(&body).unwrap();
+    assert!(updated["member"]["monthlyLimitMicroCredits"].is_null());
+    assert_eq!(updated["member"]["status"], "suspended");
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/responses",
+            &request_body,
+            &[("authorization", &member_key_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(response_error_code(&body), "insufficient_credits");
+    let (_, member_overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &member.access_token).await;
+    assert_eq!(member_overview["credits"]["balanceMicroCredits"], 0);
+    assert_eq!(member_overview["team"]["memberStatus"], "suspended");
+
+    // Reactivate, restore all models, then remove the member.
+    let (status, _, _) = send(
+        &env.app,
+        patch_json_request(
+            &member_path,
+            &json!({ "monthlyLimitMicroCredits": 100_000_000_i64, "status": "active" }),
+            &[("authorization", &owner_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = send(
+        &env.app,
+        put_json_request(
+            "/v1/team/models",
+            &json!({ "allowedModels": null }),
+            &[("authorization", &owner_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let all_models: Value = serde_json::from_slice(&body).unwrap();
+    assert!(all_models["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["enabled"] == true));
+    let (status, _, body) = send(
+        &env.app,
+        delete_request(&member_path, &[("authorization", &owner_auth)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (_, member_overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &member.access_token).await;
+    assert!(member_overview["team"].is_null());
+    let (_, roster) = path_parameter_get(&env.app, "/v1/team", &owner.access_token).await;
+    assert_eq!(roster["team"]["seatsUsed"], 1);
+    assert_eq!(roster["members"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn business_team_guards_seats_status_and_owner_deletion() {
+    let _guard = test_lock().lock().await;
+    let Some(env) = setup_env(false).await else {
+        eprintln!("ignored: TEST_DATABASE_URL/DATABASE_URL não definido");
+        return;
+    };
+    let owner = bootstrap_user(&env, "team-owner2@example.com").await;
+    let member_a = bootstrap_user(&env, "team-member-a@example.com").await;
+    let member_b = bootstrap_user(&env, "team-member-b@example.com").await;
+    let owner_auth = bearer(&owner.access_token);
+
+    // Active Business subscription + team + owner pool (direct fixtures for
+    // the guard/status paths; activation itself is covered by the webhook test).
+    let subscription_id = Uuid::new_v4();
+    let sub_hash = env
+        .state
+        .config
+        .crypto
+        .blind_index("stripe-subscription", "sub_team_2");
+    sqlx::query(
+        "INSERT INTO subscriptions
+            (id, user_id, plan_id, status, stripe_subscription_hash, current_period_start, current_period_end)
+         VALUES ($1, $2, 'business-149', 'active', $3, now(), now() + interval '30 days')",
+    )
+    .bind(subscription_id)
+    .bind(owner.user_id)
+    .bind(&sub_hash)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let team_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO teams (id, owner_user_id, name, plan_id, max_members, subscription_id, status)
+         VALUES ($1, $2, 'Team Two', 'business-149', 10, $3, 'active')",
+    )
+    .bind(team_id)
+    .bind(owner.user_id)
+    .bind(subscription_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO wallets (user_id, balance_credits_micros) VALUES ($1, 10000000000)
+         ON CONFLICT (user_id) DO UPDATE SET balance_credits_micros = EXCLUDED.balance_credits_micros",
+    )
+    .bind(owner.user_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    // A member with an open subscription cannot be added until it is gone.
+    let member_sub = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO subscriptions (id, user_id, plan_id, status)
+         VALUES ($1, $2, 'monthly-10', 'active')",
+    )
+    .bind(member_sub)
+    .bind(member_a.user_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/team/members",
+            &json!({ "email": "team-member-a@example.com" }),
+            &[("authorization", &owner_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "member_has_subscription");
+    sqlx::query("DELETE FROM subscriptions WHERE id = $1")
+        .bind(member_sub)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/team/members",
+            &json!({ "email": "team-member-a@example.com" }),
+            &[("authorization", &owner_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (_, member_overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &member_a.access_token).await;
+    assert_eq!(
+        member_overview["credits"]["balanceMicroCredits"],
+        10_000_000_000_i64
+    );
+    assert_eq!(member_overview["team"]["active"], true);
+
+    // Seat limit uses the persisted maxMembers.
+    sqlx::query("UPDATE teams SET max_members = 2 WHERE id = $1")
+        .bind(team_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/team/members",
+            &json!({ "email": "team-member-b@example.com" }),
+            &[("authorization", &owner_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response_error_code(&body), "team_full");
+
+    // Member leaves, freeing the seat for the next account.
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/team/leave",
+            &json!({}),
+            &[("authorization", &bearer(&member_a.access_token))],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (status, _, body) = send(
+        &env.app,
+        post_json_request(
+            "/v1/team/members",
+            &json!({ "email": "team-member-b@example.com" }),
+            &[("authorization", &owner_auth)],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // Payment failure inactivates team access; recovery reactivates it.
+    let metadata = json!({
+        "subscription_id": subscription_id.to_string(),
+        "user_id": owner.user_id.to_string(),
+        "plan_id": "business-149",
+    });
+    let failed = json!({
+        "id": "evt_team_fail",
+        "type": "invoice.payment_failed",
+        "data": { "object": {
+            "id": "in_team_failed",
+            "subscription": "sub_team_2",
+            "parent": { "subscription_details": {
+                "subscription": "sub_team_2",
+                "metadata": metadata,
+            }}
+        }}
+    });
+    let (status, _, body) = send(&env.app, signed_webhook_request(&failed)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (_, member_overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &member_b.access_token).await;
+    assert_eq!(member_overview["credits"]["balanceMicroCredits"], 0);
+    assert_eq!(member_overview["team"]["active"], false);
+
+    let updated = json!({
+        "id": "evt_team_recover",
+        "type": "customer.subscription.updated",
+        "data": { "object": {
+            "id": "sub_team_2",
+            "status": "active",
+            "cancel_at_period_end": false,
+            "current_period_start": 1_800_000_000,
+            "current_period_end": 1_805_184_000,
+            "metadata": metadata,
+        }}
+    });
+    let (status, _, body) = send(&env.app, signed_webhook_request(&updated)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (_, member_overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &member_b.access_token).await;
+    assert_eq!(
+        member_overview["credits"]["balanceMicroCredits"],
+        10_000_000_000_i64
+    );
+    assert_eq!(member_overview["team"]["active"], true);
+
+    // Deleting the owner disables the team and removes its members.
+    let mut tx = env.pool.begin().await.unwrap();
+    zylara_api::account::deletion::delete_user_account_tx(&mut tx, owner.user_id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (team_status,): (String,) = sqlx::query_as("SELECT status FROM teams WHERE id = $1")
+        .bind(team_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(team_status, "disabled");
+    let (member_count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*)::BIGINT FROM team_members WHERE team_id = $1")
+            .bind(team_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(member_count, 0);
+    let (_, member_overview) =
+        path_parameter_get(&env.app, "/v1/account/overview", &member_b.access_token).await;
+    assert!(member_overview["team"].is_null());
+    assert_eq!(member_overview["credits"]["balanceMicroCredits"], 0);
 }
 
 #[allow(dead_code)]

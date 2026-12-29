@@ -55,9 +55,20 @@ async fn models_inner(
             "O catálogo de modelos ainda não foi sincronizado.",
         ));
     }
+    let billing =
+        crate::team::resolve_billing_context(&state.pool, &state.config, auth.user_id).await?;
+    let mut models = registry.public_models_json(&state.config);
+    if let Some(allowed_models) = billing.allowed_models() {
+        models.retain(|model| {
+            model
+                .get("id")
+                .and_then(|value| value.as_str())
+                .is_some_and(|id| allowed_models.iter().any(|allowed| allowed == id))
+        });
+    }
     let mut response = Json(json!({
         "object": "list",
-        "data": registry.public_models_json(&state.config),
+        "data": models,
     }))
     .into_response();
     response
