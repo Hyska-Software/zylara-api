@@ -1,7 +1,7 @@
 /* Páginas de conta e acesso do ZylaraAI.
  *
  * Tokens e receitas do design system do LuminaSite (DESIGN.md §3): tema
- * escuro fixo, canvas plano, card com hairline inset e glint de acento,
+ * escuro fixo, canvas plano, palco em pixel art, card com hairline inset e faixa pixelada,
  * campos tonais de 40px, botões arredondados e alertas soft. Nada de hex
  * solto nos componentes: tudo deriva dos tokens abaixo com var()/color-mix.
  */
@@ -127,8 +127,55 @@ svg {
 }
 
 /* ---------------------------------------------------------------------------
- * Shell: coluna única centralizada sobre o canvas plano (sem glows/blobs).
+ * Layout: palco em pixel art + coluna do formulário (canvas plano, sem glows).
+ * No celular o palco vira uma faixa no topo.
  * ------------------------------------------------------------------------- */
+
+.layout {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.stage {
+  position: relative;
+  height: 11rem;
+  flex: none;
+  overflow: hidden;
+  background-color: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.stage-scene {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: bottom;
+  image-rendering: pixelated;
+}
+
+.sprite {
+  position: absolute;
+  image-rendering: pixelated;
+  animation: sprite-float 5s ease-in-out infinite;
+}
+
+.sprite-a { left: 12%; bottom: 22%; }
+.sprite-b { left: 46%; bottom: 46%; animation-delay: -1.6s; animation-duration: 6s; }
+.sprite-c { right: 12%; bottom: 28%; animation-delay: -3.1s; animation-duration: 5.5s; }
+
+.stage-copy {
+  display: none;
+}
+
+/* Quadros inteiros: o movimento salta de pixel em pixel, como um sprite. */
+@keyframes sprite-float {
+  0%, 100% { translate: 0 0; }
+  25%, 75% { translate: 0 -4px; }
+  50% { translate: 0 -8px; }
+}
 
 .shell {
   width: 100%;
@@ -138,6 +185,45 @@ svg {
   display: flex;
   flex-direction: column;
   gap: 1.25rem;
+}
+
+@media (min-width: 900px) {
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+  }
+
+  .stage {
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    height: 100svh;
+    border-bottom: 0;
+    border-right: 1px solid var(--border);
+  }
+
+  .stage-copy {
+    position: absolute;
+    top: 40px;
+    left: 40px;
+    right: 40px;
+    display: block;
+    max-width: 22rem;
+  }
+
+  .stage-title {
+    font-size: 1.5rem;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: var(--tracking-tight);
+    text-wrap: balance;
+  }
+
+  .stage-text {
+    margin-top: 10px;
+    color: var(--foreground-muted);
+    font-size: 0.8125rem;
+  }
 }
 
 .topbar {
@@ -218,15 +304,16 @@ svg {
   content: '';
   position: absolute;
   top: 0;
-  right: 18%;
-  left: 18%;
-  height: 1px;
+  right: 0;
+  left: 0;
+  height: 4px;
   pointer-events: none;
-  background: linear-gradient(
+  background: repeating-linear-gradient(
     90deg,
-    transparent,
-    color-mix(in oklab, var(--accent) 55%, transparent),
-    transparent
+    var(--accent) 0 8px,
+    var(--accent-soft) 8px 16px,
+    color-mix(in oklab, var(--accent) 45%, var(--surface-raised)) 16px 24px,
+    var(--accent-soft) 24px 32px
   );
 }
 
@@ -248,7 +335,19 @@ svg {
  * Tipografia do card.
  * ------------------------------------------------------------------------- */
 
+.pixel-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  background-color: var(--accent);
+  box-shadow: 6px 6px 0 var(--accent-soft), 6px 0 0 color-mix(in oklab, var(--accent) 45%, transparent);
+  margin-right: 8px;
+}
+
 .eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   margin: 0 0 10px;
   color: var(--foreground-muted);
   font-size: 0.75rem;
@@ -672,6 +771,14 @@ form {
  * ------------------------------------------------------------------------- */
 
 @media (max-width: 480px) {
+  .stage {
+    height: 9rem;
+  }
+
+  .sprite {
+    scale: 0.75;
+  }
+
   .shell {
     padding: 20px 16px 20px;
     gap: 1rem;
@@ -701,6 +808,10 @@ form {
   *::after {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
+  }
+
+  .sprite {
+    animation: none;
   }
 
   .btn-primary:hover,

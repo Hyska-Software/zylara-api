@@ -171,7 +171,7 @@ mod tests {
             "título sem âncora de acessibilidade"
         );
         assert!(
-            html.contains("href=\"/assets/web.css?v=4\""),
+            html.contains("href=\"/assets/web.css?v=5\""),
             "stylesheet sem versão"
         );
         assert!(

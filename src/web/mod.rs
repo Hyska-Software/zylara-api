@@ -39,6 +39,11 @@ use crate::state::AppState;
 pub const BASE_CSS: &str = include_str!("templates/base.css");
 pub const MARK_SVG: &str = include_str!("assets/zylara-mark.svg");
 pub const GOOGLE_G_SVG: &str = include_str!("assets/google-g.svg");
+/// Cenário e sprites em pixel art das páginas de acesso.
+pub const PIXEL_SCENE_SVG: &str = include_str!("assets/pixel-scene.svg");
+pub const AGENT_GUARDIAN_SVG: &str = include_str!("assets/guardian.svg");
+pub const AGENT_CODER_SVG: &str = include_str!("assets/coder.svg");
+pub const AGENT_ASSISTANT_SVG: &str = include_str!("assets/assistant.svg");
 
 fn encode(value: &str) -> String {
     percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
@@ -355,6 +360,33 @@ pub async fn web_google_g_svg() -> Response {
         GOOGLE_G_SVG,
     )
         .into_response()
+}
+
+fn svg_asset(body: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+pub async fn web_pixel_scene_svg() -> Response {
+    svg_asset(PIXEL_SCENE_SVG)
+}
+
+pub async fn web_agent_guardian_svg() -> Response {
+    svg_asset(AGENT_GUARDIAN_SVG)
+}
+
+pub async fn web_agent_coder_svg() -> Response {
+    svg_asset(AGENT_CODER_SVG)
+}
+
+pub async fn web_agent_assistant_svg() -> Response {
+    svg_asset(AGENT_ASSISTANT_SVG)
 }
 
 /// `GET /` — minimal landing page.
@@ -1373,6 +1405,20 @@ mod design_tests {
             !MARK_SVG.contains("style="),
             "SVG com estilo inline seria bloqueado pela CSP"
         );
+    }
+
+    #[test]
+    fn pixel_art_assets_are_csp_safe() {
+        for svg in [
+            super::PIXEL_SCENE_SVG,
+            super::AGENT_GUARDIAN_SVG,
+            super::AGENT_CODER_SVG,
+            super::AGENT_ASSISTANT_SVG,
+        ] {
+            assert!(svg.contains("crispEdges"));
+            assert!(!svg.contains("style="));
+            assert!(!svg.contains("<script"));
+        }
     }
 
     #[test]

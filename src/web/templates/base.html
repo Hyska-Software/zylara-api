@@ -9,30 +9,43 @@
   <meta name="robots" content="noindex, nofollow">
   <title>{% block title %}ZylaraAI{% endblock %}</title>
   <link rel="icon" type="image/svg+xml" href="/assets/zylara-mark.svg">
-  <link rel="stylesheet" href="/assets/web.css?v=4">
+  <link rel="stylesheet" href="/assets/web.css?v=5">
 </head>
 <body>
-  <div class="shell">
-    <header class="topbar">
-      <a class="brand" href="/" aria-label="Zylara">
-        <img class="brand-mark" src="/assets/zylara-mark.svg" width="28" height="28" alt="">
-        <span class="brand-word">Zylara</span>
-      </a>
-      <span class="brand-tag">ZylaraAI</span>
-    </header>
+  <div class="layout">
+    <aside class="stage" aria-hidden="true">
+      <img class="stage-scene" src="/assets/pixel-scene.svg" alt="">
+      <img class="sprite sprite-a" src="/assets/agents/guardian.svg" width="72" height="72" alt="">
+      <img class="sprite sprite-b" src="/assets/agents/coder.svg" width="48" height="48" alt="">
+      <img class="sprite sprite-c" src="/assets/agents/assistant.svg" width="60" height="60" alt="">
+      <div class="stage-copy">
+        <p class="stage-title">Seu time de agentes, sempre a postos.</p>
+        <p class="stage-text">Uma conta ZylaraAI para o app, os créditos e as chaves de API.</p>
+      </div>
+    </aside>
 
-    <main class="auth-main" id="main">
-      <section class="auth-card" aria-labelledby="auth-title">
-        <p class="eyebrow">{% block eyebrow %}Conta ZylaraAI{% endblock %}</p>
-        {% block content %}{% endblock %}
-      </section>
-    </main>
+    <div class="shell">
+      <header class="topbar">
+        <a class="brand" href="/" aria-label="Zylara">
+          <img class="brand-mark" src="/assets/zylara-mark.svg" width="28" height="28" alt="">
+          <span class="brand-word">Zylara</span>
+        </a>
+        <span class="brand-tag">ZylaraAI</span>
+      </header>
 
-    <footer class="foot">
-      <span>ZylaraAI</span>
-      <span class="foot-sep" aria-hidden="true">·</span>
-      <span>Conta e acesso</span>
-    </footer>
+      <main class="auth-main" id="main">
+        <section class="auth-card" aria-labelledby="auth-title">
+          <p class="eyebrow"><span class="pixel-dot" aria-hidden="true"></span>{% block eyebrow %}Conta ZylaraAI{% endblock %}</p>
+          {% block content %}{% endblock %}
+        </section>
+      </main>
+
+      <footer class="foot">
+        <span>ZylaraAI</span>
+        <span class="foot-sep" aria-hidden="true">·</span>
+        <span>Conta e acesso</span>
+      </footer>
+    </div>
   </div>
 </body>
 </html>
