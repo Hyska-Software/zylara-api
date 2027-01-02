@@ -389,14 +389,16 @@ pub async fn web_agent_assistant_svg() -> Response {
     svg_asset(AGENT_ASSISTANT_SVG)
 }
 
-/// `GET /` — minimal landing page.
+/// Site console page where a signed-in browser lands when no `return_to` asks
+/// for somewhere else.
+fn console_url(public_web_url: &str) -> String {
+    format!("{}/pt-BR/billing", public_web_url.trim_end_matches('/'))
+}
+
+/// `GET /` — sends signed-in browsers to the site console, others to login.
 pub async fn root(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match resolve_browser_session(&state, &headers).await {
-        Ok(Some(_)) => message_page(
-            StatusCode::OK,
-            "ZylaraAI",
-            "Sua conta está conectada. Volte ao aplicativo Zylara para continuar.",
-        ),
+        Ok(Some(_)) => Redirect::to(&console_url(&state.config.public_web_url)).into_response(),
         _ => Redirect::to("/login").into_response(),
     }
 }
@@ -584,7 +586,7 @@ pub async fn login_submit(
         }
     };
     let destination = if return_to.is_empty() {
-        "/login?notice=welcome".to_string()
+        console_url(&state.config.public_web_url)
     } else {
         return_to
     };
@@ -1405,6 +1407,14 @@ mod design_tests {
             !MARK_SVG.contains("style="),
             "SVG com estilo inline seria bloqueado pela CSP"
         );
+    }
+
+    #[test]
+    fn console_url_points_to_the_site_billing_page() {
+        use super::console_url;
+        for web in ["https://www.zylara.dev", "https://www.zylara.dev/"] {
+            assert_eq!(console_url(web), "https://www.zylara.dev/pt-BR/billing");
+        }
     }
 
     #[test]
